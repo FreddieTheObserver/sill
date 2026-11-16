@@ -288,6 +288,11 @@ impl App {
         if let Some(seconds) = self.opts.run_for {
             unsafe { SetTimer(Some(self.hwnd), TIMER_QUIT, seconds * 1000, None) };
         }
+        // The shell only announces changes, so an app that was already
+        // fullscreen when the dock started would otherwise sit under it.
+        if !self.opts.headless {
+            self.check_fullscreen();
+        }
         Ok(())
     }
 
@@ -394,12 +399,20 @@ impl App {
     fn fullscreen_in_front(&self) -> bool {
         let monitor = monitor_rect(self.hwnd);
         let (class, rect) = foreground_window();
-        // The desktop fills the monitor too, but it is not an app.
-        !matches!(class.as_str(), "" | "Progman" | "WorkerW")
-            && rect.left <= monitor.left
+        let covers = rect.left <= monitor.left
             && rect.top <= monitor.top
             && rect.right >= monitor.right
-            && rect.bottom >= monitor.bottom
+            && rect.bottom >= monitor.bottom;
+        // A maximized window's frame hangs past the edges, so it covers the
+        // whole monitor whenever nothing reserves a strip, as for a moment
+        // after the dock hides the taskbar. Fullscreen apps fit exactly.
+        let overhangs = rect.left < monitor.left
+            || rect.top < monitor.top
+            || rect.right > monitor.right
+            || rect.bottom > monitor.bottom;
+        let framed_maximized = overhangs && unsafe { IsZoomed(GetForegroundWindow()) }.as_bool();
+        // The desktop fills the monitor too, but it is not an app.
+        !matches!(class.as_str(), "" | "Progman" | "WorkerW") && covers && !framed_maximized
     }
 
     fn check_fullscreen(&mut self) {
