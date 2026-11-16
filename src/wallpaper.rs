@@ -1,4 +1,4 @@
-use std::{ffi::c_void, fs, time::SystemTime};
+use std::{fs, time::SystemTime};
 use windows::{
     Win32::{
         Foundation::*,
@@ -11,14 +11,13 @@ use windows::{
                 *,
             },
             Registry::*,
-            Threading::*,
         },
         UI::Shell::*,
     },
     core::*,
 };
 
-use crate::{bar::Notifier, log};
+use crate::{bar::Notifier, log, regwatch::RegistryWatch};
 
 // The wallpaper pixels behind `rect` (screen coordinates), as opaque RGBA8 in
 // sRGB. We only ever decode this strip, never the whole image, so a 4K
@@ -273,83 +272,11 @@ unsafe fn blit_image(
 // no message for this (a wallpaper set from Settings or the Photos app reaches
 // no window at all), but it always rewrites this registry key, so that is
 // what we wait on. The key holds other desktop settings too, hence "may".
-pub struct Watch {
-    key: HKEY,
-    event: HANDLE,
-    wait: HANDLE,
-    notifier: *mut Notifier,
-}
-
-unsafe extern "system" fn on_key_changed(context: *mut c_void, _timed_out: bool) {
-    unsafe { (*(context as *const Notifier)).notify() };
-}
-
-impl Watch {
-    pub fn new(notifier: Notifier) -> Option<Self> {
-        unsafe {
-            let mut key = HKEY::default();
-            let opened = RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                w!("Control Panel\\Desktop"),
-                None,
-                KEY_NOTIFY,
-                &mut key,
-            );
-            if opened != ERROR_SUCCESS {
-                return None;
-            }
-            let Ok(event) = CreateEventW(None, false, false, PCWSTR::null()) else {
-                let _ = RegCloseKey(key);
-                return None;
-            };
-            let mut watch = Self {
-                key,
-                event,
-                wait: HANDLE::default(),
-                notifier: Box::into_raw(Box::new(notifier)),
-            };
-            watch.arm();
-            // A system thread-pool thread does the waiting; we get no thread
-            // of our own and nothing ever polls.
-            let registered = RegisterWaitForSingleObject(
-                &mut watch.wait,
-                event,
-                Some(on_key_changed),
-                Some(watch.notifier as *const c_void),
-                INFINITE,
-                WT_EXECUTEINWAITTHREAD,
-            );
-            // On failure `wait` stays null and Drop cleans up the rest.
-            registered.is_ok().then_some(watch)
-        }
-    }
-
-    // The registry reports one change per request, so this is called again
-    // after every notification.
-    pub fn arm(&self) {
-        unsafe {
-            let _ = RegNotifyChangeKeyValue(
-                self.key,
-                false,
-                REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
-                Some(self.event),
-                true,
-            );
-        }
-    }
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.wait.is_invalid() {
-                // INVALID_HANDLE_VALUE makes this wait for a running callback,
-                // so the notifier is never freed under it.
-                let _ = UnregisterWaitEx(self.wait, Some(INVALID_HANDLE_VALUE));
-            }
-            let _ = CloseHandle(self.event);
-            let _ = RegCloseKey(self.key);
-            drop(Box::from_raw(self.notifier));
-        }
-    }
+pub fn watch(notifier: Notifier) -> Option<RegistryWatch> {
+    RegistryWatch::new(
+        HKEY_CURRENT_USER,
+        w!("Control Panel\\Desktop"),
+        false,
+        notifier,
+    )
 }

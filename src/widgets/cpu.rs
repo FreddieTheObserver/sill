@@ -1,14 +1,10 @@
 use std::{collections::VecDeque, time::Duration};
 use windows::{
-    Win32::{
-        Foundation::FILETIME,
-        System::Threading::GetSystemTimes,
-        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-    },
+    Win32::{Foundation::FILETIME, System::Threading::GetSystemTimes},
     core::w,
 };
 
-use super::{Wake, Widget};
+use super::{Wake, Widget, launch};
 use crate::bar::element::{Element, label, row, spark, text, value};
 
 const HISTORY: usize = 30;
@@ -75,15 +71,6 @@ impl Widget for Cpu {
     }
 
     fn on_click(&mut self, _target: u32) {
-        unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                w!("taskmgr.exe"),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-        }
+        launch(w!("taskmgr.exe"));
     }
 }

@@ -56,12 +56,20 @@ const FAINT: D2D1_COLOR_F = D2D1_COLOR_F {
     b: 1.0,
     a: 0.16,
 };
+const UNDER: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.32,
+};
 
-// How a worker thread tells the window that results are waiting.
+// How another thread tells the window that something is waiting for it.
+// `param` arrives as the message's wParam.
 #[derive(Clone, Copy)]
 pub struct Notifier {
     pub hwnd: isize,
     pub message: u32,
+    pub param: usize,
 }
 
 impl Notifier {
@@ -70,7 +78,7 @@ impl Notifier {
             let _ = PostMessageW(
                 Some(HWND(self.hwnd as _)),
                 self.message,
-                WPARAM(0),
+                WPARAM(self.param),
                 LPARAM(0),
             );
         }
@@ -93,6 +101,12 @@ enum Prepared {
     Spark {
         values: Vec<f32>,
         capacity: usize,
+        size: (f32, f32),
+    },
+    Glyph {
+        layout: IDWriteTextLayout,
+        under: Option<IDWriteTextLayout>,
+        tone: Tone,
         size: (f32, f32),
     },
     Icon {
@@ -118,7 +132,9 @@ enum Prepared {
 struct Typeset {
     dwrite: IDWriteFactory,
     format: IDWriteTextFormat,
+    icons: IDWriteTextFormat,
     tabular: IDWriteTypography,
+    ellipsis: IDWriteInlineObject,
     scale: f32,
 }
 
@@ -141,10 +157,27 @@ impl Typeset {
                 nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
                 parameter: 1,
             })?;
+            let ellipsis = dev.dwrite.CreateEllipsisTrimmingSign(&format)?;
+            // Each glyph gets its own square layout, so centring both ways
+            // puts the icon in the middle whatever the font's metrics.
+            let icons = dev.dwrite.CreateTextFormat(
+                w!("Segoe Fluent Icons"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                VALUE_SIZE * scale,
+                w!(""),
+            )?;
+            icons.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            icons.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            icons.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             Ok(Self {
                 dwrite: dev.dwrite.clone(),
                 format,
+                icons,
                 tabular,
+                ellipsis,
                 scale,
             })
         }
@@ -154,9 +187,27 @@ impl Typeset {
         (dip * self.scale).round()
     }
 
+    // `side` is in physical pixels.
+    fn glyph(&self, code: char, side: f32) -> Result<IDWriteTextLayout> {
+        let mut buffer = [0u16; 2];
+        let text = code.encode_utf16(&mut buffer);
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(text, &self.icons, side, side)?;
+            layout.SetFontSize(
+                side,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: text.len() as u32,
+                },
+            )?;
+            Ok(layout)
+        }
+    }
+
     fn shape(
         &self,
         spans: &[Span],
+        limit: Option<f32>,
     ) -> Result<(IDWriteTextLayout, Vec<DWRITE_TEXT_RANGE>, (f32, f32))> {
         let mut text: Vec<u16> = Vec::new();
         let mut labels = Vec::new();
@@ -170,10 +221,21 @@ impl Typeset {
                 });
             }
         }
+        let width = limit.map_or(8192.0, |dip| self.px(dip));
         unsafe {
             let layout = self
                 .dwrite
-                .CreateTextLayout(&text, &self.format, 8192.0, 8192.0)?;
+                .CreateTextLayout(&text, &self.format, width, 8192.0)?;
+            if limit.is_some() {
+                layout.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    },
+                    &self.ellipsis,
+                )?;
+            }
             let everything = DWRITE_TEXT_RANGE {
                 startPosition: 0,
                 length: text.len() as u32,
@@ -186,7 +248,7 @@ impl Typeset {
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let size = (
-                metrics.widthIncludingTrailingWhitespace.ceil(),
+                metrics.widthIncludingTrailingWhitespace.min(width).ceil(),
                 metrics.height.ceil(),
             );
             Ok((layout, labels, size))
@@ -199,15 +261,33 @@ fn prepare(typeset: &Typeset, icons: &mut Icons, element: &Element) -> Result<Pr
         list.iter().map(|c| prepare(typeset, icons, c)).collect()
     };
     Ok(match element {
-        Element::Text { spans, widest } => {
-            let (layout, labels, mut size) = typeset.shape(spans)?;
+        Element::Text {
+            spans,
+            widest,
+            limit,
+        } => {
+            let (layout, labels, mut size) = typeset.shape(spans, *limit)?;
             if !widest.is_empty() {
-                size.0 = size.0.max(typeset.shape(widest)?.2.0);
+                size.0 = size.0.max(typeset.shape(widest, *limit)?.2.0);
             }
             Prepared::Text {
                 layout,
                 labels,
                 size,
+            }
+        }
+        Element::Glyph {
+            code,
+            under,
+            size,
+            tone,
+        } => {
+            let side = typeset.px(*size);
+            Prepared::Glyph {
+                layout: typeset.glyph(*code, side)?,
+                under: under.map(|c| typeset.glyph(c, side)).transpose()?,
+                tone: *tone,
+                size: (side, side),
             }
         }
         Element::Spark { values, capacity } => Prepared::Spark {
@@ -274,6 +354,7 @@ fn build(tree: &mut TaffyTree<()>, prepared: &Prepared) -> Result<NodeId> {
     match prepared {
         Prepared::Text { size, .. }
         | Prepared::Spark { size, .. }
+        | Prepared::Glyph { size, .. }
         | Prepared::Icon { size, .. }
         | Prepared::Pill { size, .. } => lay(tree.new_leaf(fixed(*size))),
         Prepared::Stack {
@@ -375,6 +456,7 @@ unsafe fn paint(dc: &ID2D1DeviceContext, placed: &[Placed], scale: f32) -> Resul
         let bright = dc.CreateSolidColorBrush(&BRIGHT, None)?;
         let dim = dc.CreateSolidColorBrush(&DIM, None)?;
         let faint = dc.CreateSolidColorBrush(&FAINT, None)?;
+        let underlay = dc.CreateSolidColorBrush(&UNDER, None)?;
         for item in placed {
             let rect = D2D_RECT_F {
                 left: item.x,
@@ -415,6 +497,26 @@ unsafe fn paint(dc: &ID2D1DeviceContext, placed: &[Placed], scale: f32) -> Resul
                             None,
                         );
                     }
+                }
+                Prepared::Glyph {
+                    layout,
+                    under,
+                    tone,
+                    ..
+                } => {
+                    let brush = match tone {
+                        Tone::Bright => &bright,
+                        Tone::Dim => &dim,
+                        Tone::Hidden => continue,
+                    };
+                    let origin = Vector2 {
+                        X: item.x,
+                        Y: item.y,
+                    };
+                    if let Some(under) = under {
+                        dc.DrawTextLayout(origin, under, &underlay, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                    dc.DrawTextLayout(origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 Prepared::Icon {
                     bitmap: Some(bitmap),
@@ -479,6 +581,7 @@ pub struct Bar {
     typeset: Option<Typeset>,
     icons: Icons,
     area: RECT,
+    log_views: bool,
 }
 
 // A slot index and a region index within it.
@@ -489,6 +592,7 @@ impl Bar {
         dev: &Devices,
         widgets: Vec<(Section, Box<dyn Widget>)>,
         notifier: Notifier,
+        log_views: bool,
     ) -> Result<Self> {
         let container = dev.compositor.CreateContainerVisual()?;
         let mut slots = Vec::with_capacity(widgets.len());
@@ -511,6 +615,7 @@ impl Bar {
             typeset: None,
             icons: Icons::new(dev, notifier),
             area: RECT::default(),
+            log_views,
         })
     }
 
@@ -565,13 +670,22 @@ impl Bar {
     }
 
     pub fn click(&mut self, target: Target) -> Result<bool> {
+        self.act(target, |widget, id| widget.on_click(id))
+    }
+
+    pub fn scroll(&mut self, target: Target, notches: f32) -> Result<bool> {
+        self.act(target, |widget, id| widget.on_scroll(id, notches))
+    }
+
+    fn act(&mut self, target: Target, action: impl FnOnce(&mut dyn Widget, u32)) -> Result<bool> {
         let Some(slot) = self.slots.get_mut(target.0) else {
             return Ok(false);
         };
         let Some(region) = slot.regions.get(target.1) else {
             return Ok(false);
         };
-        slot.widget.on_click(region.id);
+        let id = region.id;
+        action(slot.widget.as_mut(), id);
         self.resync(target.0)
     }
 
@@ -641,6 +755,9 @@ impl Bar {
         if !force && slot.view.as_ref() == Some(&view) {
             return Ok(false);
         }
+        if self.log_views && slot.view.as_ref() != Some(&view) {
+            crate::log!("view {index}: {view:?}");
+        }
         slot.prepared = Some(prepare(typeset, &mut self.icons, &view)?);
         slot.view = Some(view);
         Ok(true)
@@ -667,9 +784,10 @@ impl Bar {
                 return Ok(());
             };
             let content = build(&mut tree, prepared)?;
+            let empty = slot.view.as_ref().is_some_and(Element::is_empty);
             let node = lay(tree.new_with_children(
                 Style {
-                    display: Display::Flex,
+                    display: if empty { Display::None } else { Display::Flex },
                     align_items: AlignItems::CENTER,
                     flex_shrink: 0.0,
                     size: Size {
@@ -770,7 +888,9 @@ impl Bar {
             )?;
 
             // A widget without buttons of its own is one big button.
-            slot.regions = if buttons.is_empty() {
+            slot.regions = if slot.view.as_ref().is_some_and(Element::is_empty) {
+                Vec::new()
+            } else if buttons.is_empty() {
                 vec![Region {
                     id: 0,
                     rect: RECT {

@@ -76,6 +76,7 @@ impl Scene {
         hwnd: HWND,
         renderer: Renderer,
         debug: DebugView,
+        log_views: bool,
         widgets: Vec<(Section, Box<dyn Widget>)>,
         notifier: Notifier,
     ) -> Result<Self> {
@@ -101,7 +102,7 @@ impl Scene {
         let highlight_shape = c.CreateRoundedRectangleGeometry()?;
         highlight.SetClip(&c.CreateGeometricClipWithGeometry(&highlight_shape)?)?;
 
-        let bar = Bar::new(&dev, widgets, notifier)?;
+        let bar = Bar::new(&dev, widgets, notifier, log_views)?;
 
         let layers = root.Children()?;
         layers.InsertAtTop(&glass.visual)?;
@@ -271,6 +272,17 @@ impl Scene {
             self.aim_highlight()?;
         }
         Ok(Some(target.0))
+    }
+
+    // `x` and `y` are window pixels.
+    pub fn scroll(&mut self, x: i32, y: i32, notches: f32) -> Result<()> {
+        let Some(target) = self.bar.region_at(x, y) else {
+            return Ok(());
+        };
+        if self.bar.scroll(target, notches)? {
+            self.aim_highlight()?;
+        }
+        Ok(())
     }
 
     fn fade(&self, visual: &SpriteVisual, to: f32, duration_ms: u64) -> Result<()> {

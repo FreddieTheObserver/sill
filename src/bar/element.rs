@@ -50,10 +50,20 @@ pub enum Tone {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Element {
     // Spans share one baseline. `widest` is the widest content this text will
-    // ever hold; room is reserved for it so neighbours do not shift.
+    // ever hold; room is reserved for it so neighbours do not shift. Text
+    // longer than `limit` is cut short with an ellipsis.
     Text {
         spans: Vec<Span>,
         widest: Vec<Span>,
+        limit: Option<f32>,
+    },
+    // One icon from the system icon font, centred in a `size` square. `under`
+    // is drawn first, faintly, so a level can show against its full outline.
+    Glyph {
+        code: char,
+        under: Option<char>,
+        size: f32,
+        tone: Tone,
     },
     // A line graph of values in 0.0..=1.0, newest on the right.
     Spark {
@@ -91,6 +101,24 @@ pub fn text(spans: impl IntoIterator<Item = Span>) -> Element {
     Element::Text {
         spans: spans.into_iter().collect(),
         widest: Vec::new(),
+        limit: None,
+    }
+}
+
+pub fn glyph(code: char, size: f32) -> Element {
+    Element::Glyph {
+        code,
+        under: None,
+        size,
+        tone: Tone::Bright,
+    }
+}
+
+// A widget with nothing to show takes no space and no gap on the bar.
+pub fn nothing() -> Element {
+    Element::Row {
+        gap: 0.0,
+        children: Vec::new(),
     }
 }
 
@@ -142,6 +170,36 @@ impl Element {
             *widest = content.into_iter().collect();
         }
         self
+    }
+
+    pub fn limit(mut self, width: f32) -> Self {
+        if let Element::Text { limit, .. } = &mut self {
+            *limit = Some(width);
+        }
+        self
+    }
+
+    pub fn under(mut self, code: char) -> Self {
+        if let Element::Glyph { under, .. } = &mut self {
+            *under = Some(code);
+        }
+        self
+    }
+
+    pub fn tone(mut self, new: Tone) -> Self {
+        if let Element::Glyph { tone, .. } = &mut self {
+            *tone = new;
+        }
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Element::Row { children, .. } | Element::Column { children, .. } => {
+                children.is_empty()
+            }
+            _ => false,
+        }
     }
 
     pub fn has_icons(&self) -> bool {

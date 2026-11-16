@@ -5,6 +5,7 @@ mod bar;
 mod gfx;
 mod glass;
 mod icon_helper;
+mod regwatch;
 mod scene;
 mod taskbar;
 mod wallpaper;
@@ -37,7 +38,7 @@ macro_rules! log {
 pub(crate) use log;
 
 const USAGE: &str = "usage: dock-spike [--edge top|bottom] [--taskbar hide|autohide|keep] \
-[--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear] [--headless]
+[--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear] [--headless] [--log-views]
        dock-spike --restore-taskbar";
 
 const WM_APPBAR: u32 = WM_APP + 1;
@@ -45,13 +46,16 @@ const WM_APPBAR: u32 = WM_APP + 1;
 const WM_ICONS: u32 = WM_APP + 2;
 // Posted by the wallpaper watch when the desktop settings were written to.
 const WM_DESKTOP_CHANGED: u32 = WM_APP + 3;
+// Posted by widgets' own callbacks; wParam is the Signal.
+const WM_SIGNAL: u32 = WM_APP + 4;
 const TIMER_QUIT: usize = 1;
-const TIMER_WINDOWS: usize = 2;
 const TIMER_WALLPAPER: usize = 3;
 // Windows writes several values when the wallpaper changes; check once after.
 const WALLPAPER_SETTLE_MS: u32 = 250;
-// Opening an app fires a burst of window events; wait for it to settle.
-const WINDOWS_SETTLE_MS: u32 = 40;
+// Signal N owns timer TIMER_SIGNAL_BASE + N. Opening an app or dragging a
+// volume slider fires a burst of events; widgets update at most this often.
+const TIMER_SIGNAL_BASE: usize = 50;
+const SIGNAL_SETTLE_MS: u32 = 40;
 // Widget N owns timer TIMER_WIDGET_BASE + N.
 const TIMER_WIDGET_BASE: usize = 100;
 // From winuser.h: the system has woken from sleep.
@@ -85,6 +89,8 @@ struct Options {
     // Runs everything but never shows the window or touches the taskbar.
     // For measuring and testing without disturbing the desktop.
     headless: bool,
+    // Logs every widget's view when it changes, to check widgets headless.
+    log_views: bool,
 }
 
 enum Command {
@@ -102,6 +108,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> std::result::Result<Com
         run_for: None,
         debug: DebugView::None,
         headless: false,
+        log_views: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
@@ -109,6 +116,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> std::result::Result<Com
             "--restore-taskbar" => return Ok(Command::RestoreTaskbar),
             "--icon-helper" => return Ok(Command::IconHelper(value()?.into())),
             "--headless" => opts.headless = true,
+            "--log-views" => opts.log_views = true,
             "--watchdog" => {
                 return value()?
                     .parse()
@@ -167,7 +175,10 @@ struct App {
     // The message Windows uses to tell us about window changes, or 0 when no
     // widget asked for them.
     shell_hook: u32,
-    wallpaper_watch: Option<wallpaper::Watch>,
+    wallpaper_watch: Option<regwatch::RegistryWatch>,
+    // Signals waiting on their settle timer, one bit per Signal.
+    pending: u32,
+    fullscreen: bool,
     window_rect: RECT,
     tracking_mouse: bool,
     stopped: bool,
@@ -195,15 +206,23 @@ impl App {
                 hwnd,
                 opts.renderer,
                 opts.debug,
-                widgets::default_set(),
+                opts.log_views,
+                widgets::default_set(bar::Notifier {
+                    hwnd: hwnd.0 as isize,
+                    message: WM_SIGNAL,
+                    param: 0,
+                }),
                 bar::Notifier {
                     hwnd: hwnd.0 as isize,
                     message: WM_ICONS,
+                    param: 0,
                 },
             )?,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             shell_hook: 0,
             wallpaper_watch: None,
+            pending: 0,
+            fullscreen: false,
             window_rect: RECT::default(),
             tracking_mouse: false,
             stopped: false,
@@ -223,14 +242,15 @@ impl App {
         }
         self.scene.play_intro()?;
         self.arm_all();
-        self.wallpaper_watch = wallpaper::Watch::new(bar::Notifier {
+        self.wallpaper_watch = wallpaper::watch(bar::Notifier {
             hwnd: self.hwnd.0 as isize,
             message: WM_DESKTOP_CHANGED,
+            param: 0,
         });
         if self.wallpaper_watch.is_none() {
             log!("could not watch for wallpaper changes");
         }
-        if self.scene.listens(Signal::Windows) {
+        if self.scene.listens(Signal::Windows) || self.scene.listens(Signal::Language) {
             unsafe {
                 if RegisterShellHookWindow(self.hwnd).as_bool() {
                     self.shell_hook = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -286,6 +306,35 @@ impl App {
         self.arm_all();
     }
 
+    // Runs the signal's widgets shortly, unless that is already planned. Only
+    // the first event of a burst sets the timer, so a long burst still
+    // updates the widgets as it goes.
+    fn raise(&mut self, signal: Signal) {
+        // Nothing runs behind a fullscreen app; leaving it refreshes everything.
+        let bit = 1 << signal as u32;
+        if self.fullscreen || self.pending & bit != 0 {
+            return;
+        }
+        self.pending |= bit;
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_SIGNAL_BASE + signal as usize,
+                SIGNAL_SETTLE_MS,
+                None,
+            );
+        }
+    }
+
+    fn cancel_signals(&mut self) {
+        for signal in Signal::ALL {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SIGNAL_BASE + signal as usize);
+            }
+        }
+        self.pending = 0;
+    }
+
     fn reposition(&mut self, force: bool) -> Result<()> {
         let monitor = monitor_rect(self.hwnd);
         let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
@@ -332,8 +381,10 @@ impl App {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        self.fullscreen = fullscreen;
         if fullscreen {
             self.disarm_all();
+            self.cancel_signals();
         } else {
             self.refresh_widgets();
         }
@@ -376,13 +427,17 @@ impl App {
                         .check_wallpaper()
                         .unwrap_or_else(|e| log!("wallpaper reload failed: {e}"));
                 }
-                TIMER_WINDOWS => {
+                id if (TIMER_SIGNAL_BASE..TIMER_SIGNAL_BASE + Signal::ALL.len())
+                    .contains(&id) =>
+                {
                     unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_WINDOWS);
+                        let _ = KillTimer(Some(self.hwnd), id);
                     }
+                    let signal = Signal::ALL[id - TIMER_SIGNAL_BASE];
+                    self.pending &= !(1 << signal as u32);
                     self.scene
-                        .signal(Signal::Windows)
-                        .unwrap_or_else(|e| log!("window update failed: {e}"));
+                        .signal(signal)
+                        .unwrap_or_else(|e| log!("{signal:?} update failed: {e}"));
                 }
                 id if id >= TIMER_WIDGET_BASE => {
                     let index = id - TIMER_WIDGET_BASE;
@@ -393,6 +448,11 @@ impl App {
                 }
                 _ => {}
             },
+            WM_SIGNAL => {
+                if let Some(signal) = Signal::ALL.get(wparam.0) {
+                    self.raise(*signal);
+                }
+            }
             WM_DESKTOP_CHANGED => {
                 if let Some(watch) = &self.wallpaper_watch {
                     watch.arm();
@@ -441,6 +501,20 @@ impl App {
                 self.tracking_mouse = false;
                 let _ = self.scene.hover(None);
             }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                // Unlike clicks, the wheel reports screen coordinates.
+                let mut point = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe {
+                    let _ = ScreenToClient(self.hwnd, &mut point);
+                }
+                self.scene
+                    .scroll(point.x, point.y, delta as f32 / WHEEL_DELTA as f32)
+                    .unwrap_or_else(|e| log!("scroll failed: {e}"));
+            }
             WM_ENDSESSION if wparam.0 != 0 => self.stop(),
             WM_DESTROY => {
                 self.stop();
@@ -454,14 +528,13 @@ impl App {
                 // Created, destroyed, activated or replaced. The high bit only
                 // marks a fullscreen activation. Title changes are ignored on
                 // purpose: some apps retitle every second.
-                if matches!(
-                    wparam.0 as u32 & 0x7FFF,
+                match wparam.0 as u32 & 0x7FFF {
                     HSHELL_WINDOWCREATED
-                        | HSHELL_WINDOWDESTROYED
-                        | HSHELL_WINDOWACTIVATED
-                        | HSHELL_WINDOWREPLACED
-                ) {
-                    unsafe { SetTimer(Some(self.hwnd), TIMER_WINDOWS, WINDOWS_SETTLE_MS, None) };
+                    | HSHELL_WINDOWDESTROYED
+                    | HSHELL_WINDOWACTIVATED
+                    | HSHELL_WINDOWREPLACED => self.raise(Signal::Windows),
+                    HSHELL_LANGUAGE => self.raise(Signal::Language),
+                    _ => {}
                 }
             }
             m if m == self.taskbar_created => {

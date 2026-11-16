@@ -2,12 +2,9 @@ mod open_windows;
 mod pinned;
 
 use std::collections::HashMap;
-use windows::{
-    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-    core::{HSTRING, w},
-};
+use windows::core::HSTRING;
 
-use super::{Signal, Wake, Widget};
+use super::{Signal, Wake, Widget, launch};
 use crate::bar::element::{Element, Tone, button, column, icon, pill, row};
 use open_windows::Identity;
 use pinned::Pinned;
@@ -117,16 +114,7 @@ impl Widget for Apps {
         match group.windows.as_slice() {
             [] => {
                 if let Some(shortcut) = &group.shortcut {
-                    unsafe {
-                        ShellExecuteW(
-                            None,
-                            w!("open"),
-                            &HSTRING::from(shortcut),
-                            None,
-                            None,
-                            SW_SHOWNORMAL,
-                        );
-                    }
+                    launch(&HSTRING::from(shortcut));
                 }
             }
             [only] if *only == foreground => open_windows::minimize(*only),

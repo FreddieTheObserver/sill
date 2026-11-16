@@ -1,10 +1,20 @@
 mod apps;
+mod battery;
 mod clock;
 mod cpu;
+mod language;
+mod media;
+mod network;
+mod privacy;
+mod volume;
 
 use std::time::Duration;
+use windows::{
+    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    core::{PCWSTR, Param, w},
+};
 
-use crate::bar::element::Element;
+use crate::bar::{Notifier, element::Element};
 
 // A widget owns its data and says what to show. It never draws and never sets
 // a timer: the bar calls `update` when `next_wake` says so, then compares
@@ -24,16 +34,48 @@ pub trait Widget {
     // that declares no buttons of its own.
     fn on_click(&mut self, _target: u32) {}
 
+    // Positive `notches` is away from the user. Touchpads send fractions.
+    fn on_scroll(&mut self, _target: u32, _notches: f32) {}
+
     // Whether `update` should also run when this happens in the system.
     fn listens(&self, _signal: Signal) -> bool {
         false
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Signal {
     // A window was opened, closed or brought to the front.
     Windows,
+    // The keyboard language may have changed.
+    Language,
+    Power,
+    Network,
+    Audio,
+    Media,
+    // An app started or stopped using the mic, camera or location.
+    Privacy,
+}
+
+impl Signal {
+    pub const ALL: [Signal; 7] = [
+        Signal::Windows,
+        Signal::Language,
+        Signal::Power,
+        Signal::Network,
+        Signal::Audio,
+        Signal::Media,
+        Signal::Privacy,
+    ];
+
+    // How a widget's own callbacks, running on other threads, raise this
+    // signal: `base` is the window's signal message.
+    fn notifier(self, base: Notifier) -> Notifier {
+        Notifier {
+            param: self as usize,
+            ..base
+        }
+    }
 }
 
 pub struct Wake {
@@ -66,10 +108,38 @@ pub enum Section {
     End,
 }
 
-pub fn default_set() -> Vec<(Section, Box<dyn Widget>)> {
+// Opens a program, file or URI the way Explorer would.
+fn launch(target: impl Param<PCWSTR>) {
+    unsafe {
+        ShellExecuteW(None, w!("open"), target, None, None, SW_SHOWNORMAL);
+    }
+}
+
+pub fn default_set(signals: Notifier) -> Vec<(Section, Box<dyn Widget>)> {
     vec![
         (Section::Start, Box::new(cpu::Cpu::new())),
+        (
+            Section::Start,
+            Box::new(media::Media::new(Signal::Media.notifier(signals))),
+        ),
         (Section::Center, Box::new(apps::Apps::new())),
+        (
+            Section::End,
+            Box::new(privacy::Privacy::new(Signal::Privacy.notifier(signals))),
+        ),
+        (Section::End, Box::new(language::Language::new())),
+        (
+            Section::End,
+            Box::new(network::Network::new(Signal::Network.notifier(signals))),
+        ),
+        (
+            Section::End,
+            Box::new(volume::Volume::new(Signal::Audio.notifier(signals))),
+        ),
+        (
+            Section::End,
+            Box::new(battery::Battery::new(Signal::Power.notifier(signals))),
+        ),
         (Section::End, Box::new(clock::Clock::new())),
     ]
 }
