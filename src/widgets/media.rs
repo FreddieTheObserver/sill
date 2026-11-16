@@ -17,7 +17,7 @@ use crate::bar::{
 
 const ICON: f32 = 14.0;
 const CELL: (f32, f32) = (28.0, 32.0);
-const TITLE_LIMIT: f32 = 280.0;
+const TITLE_LIMIT: f32 = 140.0;
 // Segoe Fluent Icons.
 const PREVIOUS: char = '\u{E892}';
 const PLAY: char = '\u{E768}';

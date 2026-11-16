@@ -7,19 +7,31 @@ use windows::{
 use super::{Click, Wake, Widget};
 use crate::bar::element::{Element, label, text, value};
 
-// Date and time in the user's own regional format. Click to show seconds.
+// The time in the user's own regional format. Click to show the date too.
 pub struct Clock {
     date: String,
     time: String,
-    seconds: bool,
+    // The widest time this locale writes, so the dock keeps its width when
+    // 9:59 turns into 10:00.
+    widest: String,
+    show_date: bool,
 }
 
 impl Clock {
     pub fn new() -> Self {
+        let late = SYSTEMTIME {
+            wYear: 2000,
+            wMonth: 1,
+            wDay: 1,
+            wHour: 23,
+            wMinute: 59,
+            ..Default::default()
+        };
         Self {
             date: String::new(),
             time: String::new(),
-            seconds: false,
+            widest: format_time(&late),
+            show_date: false,
         }
     }
 }
@@ -39,17 +51,12 @@ fn format_date(now: &SYSTEMTIME) -> String {
     String::from_utf16_lossy(&buffer[..(written.max(1) - 1) as usize])
 }
 
-fn format_time(now: &SYSTEMTIME, seconds: bool) -> String {
+fn format_time(now: &SYSTEMTIME) -> String {
     let mut buffer = [0u16; 64];
-    let flags = if seconds {
-        TIME_FORMAT_FLAGS(0)
-    } else {
-        TIME_NOSECONDS
-    };
     let written = unsafe {
         GetTimeFormatEx(
             PCWSTR::null(),
-            flags,
+            TIME_NOSECONDS,
             Some(now),
             PCWSTR::null(),
             Some(&mut buffer),
@@ -62,27 +69,29 @@ impl Widget for Clock {
     fn update(&mut self) {
         let now = unsafe { GetLocalTime() };
         self.date = format_date(&now);
-        self.time = format_time(&now, self.seconds);
+        self.time = format_time(&now);
     }
 
     fn view(&self) -> Element {
-        text([label(format!("{}   ", self.date)), value(self.time.clone())])
+        let time = value(self.time.clone());
+        let widest = value(self.widest.clone());
+        if self.show_date {
+            let date = label(format!("{}   ", self.date));
+            text([date.clone(), time]).reserve([date, widest])
+        } else {
+            text([time]).reserve([widest])
+        }
     }
 
-    // Wakes just after the next second or minute begins, never in between.
+    // Wakes just after the next minute begins, never in between.
     fn next_wake(&self) -> Option<Wake> {
         let now = unsafe { GetLocalTime() };
-        let into_second = now.wMilliseconds.min(999) as u64;
-        let remaining = if self.seconds {
-            1000 - into_second
-        } else {
-            (60 - now.wSecond.min(59) as u64) * 1000 - into_second
-        };
+        let remaining =
+            (60 - now.wSecond.min(59) as u64) * 1000 - now.wMilliseconds.min(999) as u64;
         Some(Wake::exactly_in(Duration::from_millis(remaining + 20)))
     }
 
     fn on_click(&mut self, _click: Click) {
-        self.seconds = !self.seconds;
-        self.update();
+        self.show_date = !self.show_date;
     }
 }

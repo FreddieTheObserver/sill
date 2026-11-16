@@ -858,13 +858,16 @@ impl Bar {
         let room = area.right - area.left;
         let width = (lay(tree.layout(root))?.size.width.round() as i32).min(room);
         let left = area.left + (room - width) / 2;
-        self.pill = RECT {
+        let pill = RECT {
             left,
             top: area.top,
             right: left + width,
             bottom: area.bottom,
         };
-        let pill = self.pill;
+        if self.log_views && pill != self.pill {
+            crate::log!("bar is {width} of {room} px wide");
+        }
+        self.pill = pill;
 
         let (outset, inset) = (
             typeset.px(REGION_OUTSET) as i32,
