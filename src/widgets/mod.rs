@@ -1,11 +1,12 @@
 mod apps;
+mod audio;
 mod battery;
 mod clock;
 mod cpu;
 mod language;
 mod media;
+mod mic;
 mod network;
-mod privacy;
 mod volume;
 
 use std::time::Duration;
@@ -61,8 +62,8 @@ pub enum Signal {
     Network,
     Audio,
     Media,
-    // An app started or stopped using the mic, camera or location.
-    Privacy,
+    // An app started or stopped recording from a microphone.
+    Mic,
 }
 
 impl Signal {
@@ -73,7 +74,7 @@ impl Signal {
         Signal::Network,
         Signal::Audio,
         Signal::Media,
-        Signal::Privacy,
+        Signal::Mic,
     ];
 
     // How a widget's own callbacks, running on other threads, raise this
@@ -133,7 +134,7 @@ pub fn default_set(signals: Notifier) -> Vec<(Section, Box<dyn Widget>)> {
         (Section::Center, Box::new(apps::Apps::new())),
         (
             Section::End,
-            Box::new(privacy::Privacy::new(Signal::Privacy.notifier(signals))),
+            Box::new(mic::Mic::new(Signal::Mic.notifier(signals))),
         ),
         (Section::End, Box::new(language::Language::new())),
         (

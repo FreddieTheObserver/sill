@@ -4,14 +4,13 @@ use std::sync::{
 };
 use windows::{
     Win32::{
-        Foundation::PROPERTYKEY,
         Media::Audio::{Endpoints::*, *},
         System::Com::{CLSCTX_ALL, CoCreateInstance},
     },
-    core::{PCWSTR, Result, implement},
+    core::{Result, implement},
 };
 
-use super::{Click, Signal, Wake, Widget};
+use super::{Click, Signal, Wake, Widget, audio::DeviceWatch};
 use crate::bar::{
     Notifier,
     element::{Element, glyph, label, nothing, row, text, value},
@@ -32,8 +31,8 @@ pub struct Volume {
     devices: IMMNotificationClient,
     on_change: IAudioEndpointVolumeCallback,
     endpoint: Option<IAudioEndpointVolume>,
-    // Set from an audio thread when the default output device changes. The
-    // device itself is looked up again here, never on that thread.
+    // Set from an audio thread when audio devices change. The default device
+    // is looked up again here, never on that thread.
     device_changed: Arc<AtomicBool>,
     level: f32,
     muted: bool,
@@ -42,11 +41,7 @@ pub struct Volume {
 impl Volume {
     pub fn new(notifier: Notifier) -> Self {
         let device_changed = Arc::new(AtomicBool::new(true));
-        let devices: IMMNotificationClient = DeviceWatch {
-            notifier,
-            changed: device_changed.clone(),
-        }
-        .into();
+        let devices = DeviceWatch::client(notifier, device_changed.clone());
         let on_change: IAudioEndpointVolumeCallback = VolumeWatch { notifier }.into();
         let enumerator: Option<IMMDeviceEnumerator> =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
@@ -179,38 +174,6 @@ struct VolumeWatch {
 impl IAudioEndpointVolumeCallback_Impl for VolumeWatch_Impl {
     fn OnNotify(&self, _data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         self.notifier.notify();
-        Ok(())
-    }
-}
-
-#[implement(IMMNotificationClient)]
-struct DeviceWatch {
-    notifier: Notifier,
-    changed: Arc<AtomicBool>,
-}
-
-impl IMMNotificationClient_Impl for DeviceWatch_Impl {
-    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> Result<()> {
-        if flow == eRender && role == eConsole {
-            self.changed.store(true, Ordering::Release);
-            self.notifier.notify();
-        }
-        Ok(())
-    }
-
-    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> Result<()> {
-        Ok(())
-    }
-
-    fn OnDeviceAdded(&self, _id: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-
-    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-
-    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
         Ok(())
     }
 }
