@@ -1,0 +1,494 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod appbar;
+mod gfx;
+mod glass;
+mod taskbar;
+mod wallpaper;
+mod widgets;
+
+use std::{cell::RefCell, io::Write, mem::size_of};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW, WinRT::*},
+        UI::{
+            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
+        },
+    },
+    core::*,
+};
+
+use appbar::{AppBar, Edge};
+
+// eprintln! panics when stderr is a pipe that has closed, which would take the
+// whole dock down over a log line.
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "[dock] {}", format_args!($($arg)*));
+    }};
+}
+pub(crate) use log;
+
+const USAGE: &str = "usage: dock-spike [--edge top|bottom] [--taskbar hide|autohide|keep] \
+[--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear]
+       dock-spike --restore-taskbar";
+
+const WM_APPBAR: u32 = WM_APP + 1;
+const TIMER_CLOCK: usize = 1;
+const TIMER_CPU: usize = 2;
+const TIMER_QUIT: usize = 3;
+const CPU_INTERVAL_MS: u32 = 1000;
+const MENU_QUIT: usize = 1;
+
+// From shellapi.h; these notification codes arrive in wParam of WM_APPBAR.
+const ABN_POSCHANGED: usize = 1;
+const ABN_FULLSCREENAPP: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DebugView {
+    None,
+    Passthrough,
+    Clear,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Renderer {
+    Software,
+    Gpu,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Options {
+    edge: Edge,
+    taskbar: taskbar::Mode,
+    renderer: Renderer,
+    run_for: Option<u32>,
+    debug: DebugView,
+}
+
+enum Command {
+    Run(Options),
+    Watchdog(u32),
+    RestoreTaskbar,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> std::result::Result<Command, String> {
+    let mut opts = Options {
+        edge: Edge::Bottom,
+        taskbar: taskbar::Mode::Hide,
+        renderer: Renderer::Software,
+        run_for: None,
+        debug: DebugView::None,
+    };
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--restore-taskbar" => return Ok(Command::RestoreTaskbar),
+            "--watchdog" => {
+                return value()?
+                    .parse()
+                    .map(Command::Watchdog)
+                    .map_err(|_| "bad watchdog pid".to_string());
+            }
+            "--edge" => {
+                opts.edge = match value()?.as_str() {
+                    "top" => Edge::Top,
+                    "bottom" => Edge::Bottom,
+                    other => return Err(format!("unknown edge: {other}")),
+                }
+            }
+            "--taskbar" => {
+                opts.taskbar = match value()?.as_str() {
+                    "hide" => taskbar::Mode::Hide,
+                    "autohide" => taskbar::Mode::AutoHide,
+                    "keep" => taskbar::Mode::Keep,
+                    other => return Err(format!("unknown taskbar mode: {other}")),
+                }
+            }
+            "--renderer" => {
+                opts.renderer = match value()?.as_str() {
+                    "software" => Renderer::Software,
+                    "gpu" => Renderer::Gpu,
+                    other => return Err(format!("unknown renderer: {other}")),
+                }
+            }
+            "--run-for" => {
+                opts.run_for = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "bad --run-for value".to_string())?,
+                )
+            }
+            "--debug" => {
+                opts.debug = match value()?.as_str() {
+                    "passthrough" => DebugView::Passthrough,
+                    "clear" => DebugView::Clear,
+                    other => return Err(format!("unknown debug view: {other}")),
+                }
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Command::Run(opts))
+}
+
+struct App {
+    hwnd: HWND,
+    opts: Options,
+    appbar: AppBar,
+    taskbar: Option<taskbar::Guard>,
+    scene: gfx::Scene,
+    taskbar_created: u32,
+    window_rect: RECT,
+    tracking_mouse: bool,
+    stopped: bool,
+}
+
+fn monitor_rect(hwnd: HWND) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mut info);
+    }
+    info.rcMonitor
+}
+
+impl App {
+    fn new(hwnd: HWND, opts: Options) -> Result<Self> {
+        Ok(Self {
+            hwnd,
+            opts,
+            appbar: AppBar::new(hwnd, opts.edge),
+            taskbar: None,
+            scene: gfx::Scene::new(hwnd, opts.renderer, opts.debug)?,
+            taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+            window_rect: RECT::default(),
+            tracking_mouse: false,
+            stopped: false,
+        })
+    }
+
+    fn start(&mut self) -> Result<()> {
+        self.taskbar = taskbar::apply(self.opts.taskbar);
+        self.appbar.register(WM_APPBAR);
+        self.scene.prime_cpu();
+        self.reposition(true)?;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.scene.play_intro()?;
+        self.arm_timers();
+        if let Some(seconds) = self.opts.run_for {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_QUIT, seconds * 1000, None) };
+        }
+        Ok(())
+    }
+
+    fn arm_clock(&self) {
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_CLOCK,
+                widgets::ms_until_next_minute(),
+                None,
+            )
+        };
+    }
+
+    fn arm_timers(&self) {
+        self.arm_clock();
+        // The tolerance lets Windows batch our wake-up with other timers.
+        unsafe { SetCoalescableTimer(Some(self.hwnd), TIMER_CPU, CPU_INTERVAL_MS, None, 150) };
+    }
+
+    fn reposition(&mut self, force: bool) -> Result<()> {
+        let monitor = monitor_rect(self.hwnd);
+        let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
+        let thickness = ((gfx::BAR_HEIGHT + 2.0 * gfx::MARGIN) * scale).round() as i32;
+        let rect = self.appbar.reserve(monitor, thickness);
+        if !force && rect == self.window_rect {
+            return Ok(());
+        }
+        self.window_rect = rect;
+        log!("window {rect:?} on monitor {monitor:?}, scale {scale}");
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE,
+            )?;
+        }
+        self.scene.layout(rect, monitor, scale)
+    }
+
+    // A fullscreen app owns the screen: get out of its way and stop all work.
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        unsafe {
+            let after = if fullscreen {
+                HWND_BOTTOM
+            } else {
+                HWND_TOPMOST
+            };
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if fullscreen {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CLOCK);
+                let _ = KillTimer(Some(self.hwnd), TIMER_CPU);
+            } else {
+                self.scene.prime_cpu();
+                self.scene.tick_clock();
+                self.arm_timers();
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.appbar.remove();
+        if let Some(guard) = self.taskbar.take() {
+            guard.restore();
+        }
+    }
+
+    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_APPBAR => match wparam.0 {
+                ABN_POSCHANGED => self
+                    .reposition(false)
+                    .unwrap_or_else(|e| log!("reposition failed: {e}")),
+                ABN_FULLSCREENAPP => self.set_fullscreen(lparam.0 != 0),
+                _ => {}
+            },
+            WM_TIMER => match wparam.0 {
+                TIMER_CLOCK => {
+                    self.scene.tick_clock();
+                    self.arm_clock();
+                }
+                TIMER_CPU => self.scene.tick_cpu(),
+                TIMER_QUIT => unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                },
+                _ => {}
+            },
+            WM_SETTINGCHANGE if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize => {
+                self.scene
+                    .reload_wallpaper()
+                    .unwrap_or_else(|e| log!("wallpaper reload failed: {e}"));
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                self.reposition(true)
+                    .unwrap_or_else(|e| log!("reposition failed: {e}"));
+            }
+            WM_TIMECHANGE => {
+                self.scene.tick_clock();
+                self.arm_clock();
+            }
+            WM_MOUSEMOVE => {
+                if !self.tracking_mouse {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    self.tracking_mouse = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+                }
+                let point = (
+                    (lparam.0 & 0xFFFF) as i16 as i32,
+                    ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                );
+                let _ = self.scene.hover(Some(point));
+            }
+            WM_MOUSELEAVE => {
+                self.tracking_mouse = false;
+                let _ = self.scene.hover(None);
+            }
+            WM_ENDSESSION if wparam.0 != 0 => self.stop(),
+            WM_DESTROY => {
+                self.stop();
+                unsafe { PostQuitMessage(0) };
+            }
+            m if m == self.taskbar_created => {
+                self.appbar.mark_unregistered();
+                self.appbar.register(WM_APPBAR);
+                if let Some(guard) = &mut self.taskbar {
+                    guard.engage();
+                }
+                self.reposition(true)
+                    .unwrap_or_else(|e| log!("reposition failed: {e}"));
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+}
+
+fn show_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit dock-spike"));
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        // Without this the menu does not close when you click elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        if picked.0 as usize == MENU_QUIT {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        // These need no app state, and some arrive while a handler is already
+        // running (SetWindowPos sends WM_WINDOWPOSCHANGED synchronously).
+        match msg {
+            WM_WINDOWPOSCHANGED => appbar::notify_pos_changed(hwnd),
+            WM_ACTIVATE => appbar::notify_activate(hwnd),
+            WM_RBUTTONUP => {
+                show_menu(hwnd);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+
+        let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+        if let Some(app) = app.as_ref() {
+            match app.try_borrow_mut() {
+                Ok(mut app) => {
+                    if let Some(result) = app.handle(msg, wparam, lparam) {
+                        return result;
+                    }
+                }
+                // A notification that lands in the middle of another handler
+                // is queued again so it is not lost.
+                Err(_)
+                    if msg == WM_APPBAR || msg == WM_SETTINGCHANGE || msg == WM_DISPLAYCHANGE =>
+                {
+                    let _ = PostMessageW(Some(hwnd), msg, wparam, lparam);
+                    return LRESULT(0);
+                }
+                Err(_) => {}
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn run(opts: Options) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let _instance_lock = CreateMutexW(None, true, w!("Local\\dock-spike-single-instance"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            log!("already running");
+            return Ok(());
+        }
+
+        RoInitialize(RO_INIT_SINGLETHREADED)?;
+        let _dispatcher = CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        })?;
+
+        // Left behind only if an earlier run and its watchdog both died.
+        if taskbar::restore_from_state_file() {
+            log!("restored the taskbar after an unclean exit");
+        }
+
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = w!("DockSpikeWindow");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class,
+            w!("dock-spike"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+
+        let app = Box::new(RefCell::new(App::new(hwnd, opts)?));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*app as *const RefCell<App> as isize);
+        let started = app.borrow_mut().start();
+        started?;
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(app);
+        Ok(())
+    }
+}
+
+fn main() {
+    let command = parse_args(std::env::args().skip(1)).unwrap_or_else(|e| {
+        let _ = writeln!(std::io::stderr(), "{e}\n{USAGE}");
+        std::process::exit(2);
+    });
+    match command {
+        Command::Watchdog(pid) => taskbar::run_watchdog(pid),
+        Command::RestoreTaskbar => {
+            let found = taskbar::restore_from_state_file();
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                if found {
+                    "taskbar restored"
+                } else {
+                    "nothing to restore"
+                }
+            );
+        }
+        Command::Run(opts) => {
+            if let Err(e) = run(opts) {
+                log!("fatal: {e}");
+                taskbar::restore_from_state_file();
+                std::process::exit(1);
+            }
+        }
+    }
+}
