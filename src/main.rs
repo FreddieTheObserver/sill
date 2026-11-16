@@ -176,6 +176,9 @@ struct App {
     taskbar: Option<taskbar::Guard>,
     scene: scene::Scene,
     taskbar_created: u32,
+    // Explorer's taskbar window when we registered. Any program may announce
+    // "TaskbarCreated"; only a new window here means Explorer restarted.
+    explorer_tray: isize,
     // The message Windows uses to tell us about window changes, or 0 when no
     // widget asked for them.
     shell_hook: u32,
@@ -188,6 +191,10 @@ struct App {
     // The window in front at the last mouse down, before anything could close.
     front_at_press: isize,
     stopped: bool,
+}
+
+fn explorer_tray() -> isize {
+    taskbar::explorer_tray().map_or(0, |hwnd| hwnd.0 as isize)
 }
 
 // The class and rect of the window in front, for the log.
@@ -237,6 +244,7 @@ impl App {
                 },
             )?,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+            explorer_tray: 0,
             shell_hook: 0,
             wallpaper_watch: None,
             pending: 0,
@@ -250,6 +258,7 @@ impl App {
 
     fn start(&mut self) -> Result<()> {
         if !self.opts.headless {
+            self.explorer_tray = explorer_tray();
             self.taskbar = taskbar::apply(self.opts.taskbar);
             self.appbar.register(WM_APPBAR);
         }
@@ -605,10 +614,21 @@ impl App {
                 }
             }
             m if m == self.taskbar_created => {
-                self.appbar.mark_unregistered();
-                if !self.opts.headless {
-                    self.appbar.register(WM_APPBAR);
+                if self.opts.headless || self.stopped {
+                    return Some(LRESULT(0));
                 }
+                let tray = explorer_tray();
+                if tray == self.explorer_tray {
+                    log!(
+                        "TaskbarCreated without an Explorer restart, ignored (appbar registered: {})",
+                        self.appbar.is_registered()
+                    );
+                    return Some(LRESULT(0));
+                }
+                log!("Explorer restarted");
+                self.explorer_tray = tray;
+                self.appbar.mark_unregistered();
+                self.appbar.register(WM_APPBAR);
                 if let Some(guard) = &mut self.taskbar {
                     guard.engage();
                 }

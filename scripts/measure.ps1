@@ -17,7 +17,18 @@ using System;
 using System.Runtime.InteropServices;
 public static class Native {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    // The dock's tray host shares the taskbar's class; skip the dock's windows.
+    public static IntPtr ExplorerTray() {
+        var h = IntPtr.Zero;
+        while ((h = FindWindowEx(IntPtr.Zero, h, "Shell_TrayWnd", null)) != IntPtr.Zero) {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            try { if (System.Diagnostics.Process.GetProcessById((int)pid).ProcessName != "dock-spike") return h; }
+            catch (ArgumentException) { }
+        }
+        return IntPtr.Zero;
+    }
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, ref RECT rect, uint flags);
     [DllImport("shell32.dll")] public static extern UIntPtr SHAppBarMessage(uint msg, ref APPBARDATA data);
@@ -26,7 +37,7 @@ public static class Native {
         public uint cbSize; public IntPtr hWnd; public uint uCallbackMessage; public uint uEdge; public RECT rc; public IntPtr lParam;
     }
     public static string Desktop() {
-        var tray = FindWindow("Shell_TrayWnd", null);
+        var tray = ExplorerTray();
         var d = new APPBARDATA(); d.cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA));
         var state = SHAppBarMessage(4, ref d);
         var work = new RECT(); SystemParametersInfo(0x30, 0, ref work, 0);

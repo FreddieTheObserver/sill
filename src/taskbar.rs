@@ -44,23 +44,38 @@ fn state_path() -> PathBuf {
     base.join("dock-spike").join("taskbar.state")
 }
 
-fn trays() -> Vec<HWND> {
+// Every window of this class that is not ours. The dock's tray host has the
+// primary taskbar's class too, so a plain FindWindow may return that instead.
+fn windows_of_class(class: PCWSTR) -> Vec<HWND> {
     let mut found = Vec::new();
     unsafe {
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            found.push(primary);
-        }
+        let me = GetCurrentProcessId();
         let mut prev = None;
-        while let Ok(next) = FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), None) {
-            found.push(next);
+        while let Ok(next) = FindWindowExW(None, prev, class, None) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(next, Some(&mut pid));
+            if pid != me {
+                found.push(next);
+            }
             prev = Some(next);
         }
     }
     found
 }
 
+fn trays() -> Vec<HWND> {
+    let mut found = windows_of_class(w!("Shell_TrayWnd"));
+    found.extend(windows_of_class(w!("Shell_SecondaryTrayWnd")));
+    found
+}
+
+// Explorer's own taskbar window. A new one means Explorer has restarted.
+pub fn explorer_tray() -> Option<HWND> {
+    windows_of_class(w!("Shell_TrayWnd")).first().copied()
+}
+
 fn primary_tray() -> Option<HWND> {
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok() }
+    explorer_tray()
 }
 
 fn is_tray(hwnd: HWND) -> bool {
