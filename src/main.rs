@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appbar;
+mod bar;
 mod gfx;
 mod glass;
+mod scene;
 mod taskbar;
 mod wallpaper;
 mod widgets;
@@ -37,10 +39,11 @@ const USAGE: &str = "usage: dock-spike [--edge top|bottom] [--taskbar hide|autoh
        dock-spike --restore-taskbar";
 
 const WM_APPBAR: u32 = WM_APP + 1;
-const TIMER_CLOCK: usize = 1;
-const TIMER_CPU: usize = 2;
-const TIMER_QUIT: usize = 3;
-const CPU_INTERVAL_MS: u32 = 1000;
+const TIMER_QUIT: usize = 1;
+// Widget N owns timer TIMER_WIDGET_BASE + N.
+const TIMER_WIDGET_BASE: usize = 100;
+// From winuser.h: the system has woken from sleep.
+const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 const MENU_QUIT: usize = 1;
 
 // From shellapi.h; these notification codes arrive in wParam of WM_APPBAR.
@@ -140,7 +143,7 @@ struct App {
     opts: Options,
     appbar: AppBar,
     taskbar: Option<taskbar::Guard>,
-    scene: gfx::Scene,
+    scene: scene::Scene,
     taskbar_created: u32,
     window_rect: RECT,
     tracking_mouse: bool,
@@ -165,7 +168,7 @@ impl App {
             opts,
             appbar: AppBar::new(hwnd, opts.edge),
             taskbar: None,
-            scene: gfx::Scene::new(hwnd, opts.renderer, opts.debug)?,
+            scene: scene::Scene::new(hwnd, opts.renderer, opts.debug, widgets::default_set())?,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             window_rect: RECT::default(),
             tracking_mouse: false,
@@ -176,40 +179,65 @@ impl App {
     fn start(&mut self) -> Result<()> {
         self.taskbar = taskbar::apply(self.opts.taskbar);
         self.appbar.register(WM_APPBAR);
-        self.scene.prime_cpu();
         self.reposition(true)?;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
         self.scene.play_intro()?;
-        self.arm_timers();
+        self.arm_all();
         if let Some(seconds) = self.opts.run_for {
             unsafe { SetTimer(Some(self.hwnd), TIMER_QUIT, seconds * 1000, None) };
         }
         Ok(())
     }
 
-    fn arm_clock(&self) {
+    // Each widget gets a one-shot timer that is set again after every wake,
+    // so a widget can change its own pace (a clock switching to seconds).
+    fn arm_widget(&self, index: usize) {
+        let id = TIMER_WIDGET_BASE + index;
         unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                TIMER_CLOCK,
-                widgets::ms_until_next_minute(),
-                None,
-            )
-        };
+            match self.scene.next_wake(index) {
+                Some(wake) => {
+                    let ms = (wake.after.as_millis() as u32).max(10);
+                    if wake.precise {
+                        SetTimer(Some(self.hwnd), id, ms, None);
+                    } else {
+                        // The tolerance lets Windows batch us with other timers.
+                        SetCoalescableTimer(Some(self.hwnd), id, ms, None, (ms / 8).min(1000));
+                    }
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), id);
+                }
+            }
+        }
     }
 
-    fn arm_timers(&self) {
-        self.arm_clock();
-        // The tolerance lets Windows batch our wake-up with other timers.
-        unsafe { SetCoalescableTimer(Some(self.hwnd), TIMER_CPU, CPU_INTERVAL_MS, None, 150) };
+    fn arm_all(&self) {
+        for index in 0..self.scene.widget_count() {
+            self.arm_widget(index);
+        }
+    }
+
+    fn disarm_all(&self) {
+        for index in 0..self.scene.widget_count() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_WIDGET_BASE + index);
+            }
+        }
+    }
+
+    fn refresh_widgets(&mut self) {
+        self.scene
+            .refresh_widgets()
+            .unwrap_or_else(|e| log!("widget refresh failed: {e}"));
+        self.arm_all();
     }
 
     fn reposition(&mut self, force: bool) -> Result<()> {
         let monitor = monitor_rect(self.hwnd);
         let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
-        let thickness = ((gfx::BAR_HEIGHT + 2.0 * gfx::MARGIN) * scale).round() as i32;
+        let thickness = ((scene::BAR_HEIGHT + 2.0 * scene::MARGIN) * scale).round() as i32;
         let rect = self.appbar.reserve(monitor, thickness);
         if !force && rect == self.window_rect {
             return Ok(());
@@ -232,6 +260,10 @@ impl App {
 
     // A fullscreen app owns the screen: get out of its way and stop all work.
     fn set_fullscreen(&mut self, fullscreen: bool) {
+        log!(
+            "fullscreen app {}",
+            if fullscreen { "entered" } else { "left" }
+        );
         unsafe {
             let after = if fullscreen {
                 HWND_BOTTOM
@@ -247,14 +279,11 @@ impl App {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            if fullscreen {
-                let _ = KillTimer(Some(self.hwnd), TIMER_CLOCK);
-                let _ = KillTimer(Some(self.hwnd), TIMER_CPU);
-            } else {
-                self.scene.prime_cpu();
-                self.scene.tick_clock();
-                self.arm_timers();
-            }
+        }
+        if fullscreen {
+            self.disarm_all();
+        } else {
+            self.refresh_widgets();
         }
     }
 
@@ -279,14 +308,16 @@ impl App {
                 _ => {}
             },
             WM_TIMER => match wparam.0 {
-                TIMER_CLOCK => {
-                    self.scene.tick_clock();
-                    self.arm_clock();
-                }
-                TIMER_CPU => self.scene.tick_cpu(),
                 TIMER_QUIT => unsafe {
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 },
+                id if id >= TIMER_WIDGET_BASE => {
+                    let index = id - TIMER_WIDGET_BASE;
+                    self.scene
+                        .wake_widget(index)
+                        .unwrap_or_else(|e| log!("widget {index} failed: {e}"));
+                    self.arm_widget(index);
+                }
                 _ => {}
             },
             WM_SETTINGCHANGE if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize => {
@@ -298,9 +329,19 @@ impl App {
                 self.reposition(true)
                     .unwrap_or_else(|e| log!("reposition failed: {e}"));
             }
-            WM_TIMECHANGE => {
-                self.scene.tick_clock();
-                self.arm_clock();
+            WM_TIMECHANGE => self.refresh_widgets(),
+            WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC => self.refresh_widgets(),
+            WM_LBUTTONUP => {
+                let (x, y) = (
+                    (lparam.0 & 0xFFFF) as i16 as i32,
+                    ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                );
+                match self.scene.click(x, y) {
+                    // A click can change how often the widget wants to wake.
+                    Ok(Some(index)) => self.arm_widget(index),
+                    Ok(None) => {}
+                    Err(e) => log!("click failed: {e}"),
+                }
             }
             WM_MOUSEMOVE => {
                 if !self.tracking_mouse {

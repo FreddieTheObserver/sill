@@ -42,6 +42,7 @@ features = [
 ]
 
 [dependencies]
+taffy = { version = "0.15.1", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
 windows-numerics = "0.3.1"
 
 [build-dependencies.windows]

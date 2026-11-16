@@ -1,0 +1,340 @@
+use std::time::Duration;
+use windows::{
+    UI::{
+        Color,
+        Composition::{Desktop::DesktopWindowTarget, *},
+    },
+    Win32::{
+        Foundation::{HWND, RECT},
+        System::WinRT::Composition::ICompositorDesktopInterop,
+    },
+    core::*,
+};
+use windows_numerics::{Vector2, Vector3};
+
+use crate::{
+    DebugView, Renderer,
+    bar::Bar,
+    gfx::Devices,
+    glass::{Glass, Params},
+    wallpaper,
+    widgets::{Section, Wake, Widget},
+};
+
+// Layout, in device-independent pixels.
+pub const BAR_HEIGHT: f32 = 44.0;
+pub const MARGIN: f32 = 8.0;
+const RADIUS: f32 = 18.0;
+const BEVEL: f32 = 14.0;
+const REFRACTION: f32 = 16.0;
+const BLUR: f32 = 2.2;
+const STRIP_MARGIN: f32 = 28.0;
+const TINT: [f32; 4] = [0.015, 0.015, 0.02, 0.30];
+const HOVER_OUTSET: f32 = 10.0;
+const HOVER_INSET: f32 = 6.0;
+
+#[derive(Default)]
+struct Geometry {
+    scale: f32,
+    window: RECT,
+    monitor: RECT,
+    pill: RECT,
+}
+
+impl Geometry {
+    fn px(&self, dip: f32) -> i32 {
+        (dip * self.scale).round() as i32
+    }
+}
+
+// Everything on screen: the glass, the hover highlight and the widget bar.
+pub struct Scene {
+    dev: Devices,
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    content: ContainerVisual,
+    glass: Glass,
+    highlight: SpriteVisual,
+    highlight_shape: CompositionRoundedRectangleGeometry,
+    bar: Bar,
+    geo: Geometry,
+    strip_rect: RECT,
+    hovered: Option<usize>,
+    debug: DebugView,
+}
+
+fn ms(value: u64) -> windows::Foundation::TimeSpan {
+    Duration::from_millis(value).into()
+}
+
+impl Scene {
+    pub fn new(
+        hwnd: HWND,
+        renderer: Renderer,
+        debug: DebugView,
+        widgets: Vec<(Section, Box<dyn Widget>)>,
+    ) -> Result<Self> {
+        let dev = Devices::new(renderer)?;
+        let c = &dev.compositor;
+        let target = unsafe {
+            c.cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(hwnd, false)?
+        };
+
+        let root = c.CreateContainerVisual()?;
+        let content = c.CreateContainerVisual()?;
+        let glass = Glass::new(&dev)?;
+
+        let highlight = c.CreateSpriteVisual()?;
+        highlight.SetBrush(&c.CreateColorBrushWithColor(Color {
+            A: 34,
+            R: 255,
+            G: 255,
+            B: 255,
+        })?)?;
+        highlight.SetOpacity(0.0)?;
+        let highlight_shape = c.CreateRoundedRectangleGeometry()?;
+        highlight.SetClip(&c.CreateGeometricClipWithGeometry(&highlight_shape)?)?;
+
+        let bar = Bar::new(&dev, widgets)?;
+
+        let layers = root.Children()?;
+        layers.InsertAtTop(&glass.visual)?;
+        layers.InsertAtTop(&highlight)?;
+        layers.InsertAtTop(&content)?;
+        content.Children()?.InsertAtTop(bar.visual())?;
+        target.SetRoot(&root)?;
+
+        Ok(Self {
+            dev,
+            _target: target,
+            root,
+            content,
+            glass,
+            highlight,
+            highlight_shape,
+            bar,
+            geo: Geometry::default(),
+            strip_rect: RECT::default(),
+            hovered: None,
+            debug,
+        })
+    }
+
+    // Called whenever the window rect, monitor or DPI changes.
+    pub fn layout(&mut self, window: RECT, monitor: RECT, scale: f32) -> Result<()> {
+        let (w, h) = (window.right - window.left, window.bottom - window.top);
+        let mut geo = Geometry {
+            scale,
+            window,
+            monitor,
+            pill: RECT::default(),
+        };
+        let margin = geo.px(MARGIN);
+        geo.pill = RECT {
+            left: margin,
+            top: margin,
+            right: w - margin,
+            bottom: h - margin,
+        };
+        self.geo = geo;
+
+        let size = Vector2 {
+            X: w as f32,
+            Y: h as f32,
+        };
+        self.root.SetSize(size)?;
+        self.content.SetSize(size)?;
+        self.glass.resize(&self.dev, w as u32, h as u32)?;
+
+        self.reload_wallpaper()?;
+        self.bar.set_area(&self.dev, self.geo.pill, scale)?;
+        self.place_highlight()?;
+        self.dev.trim();
+        Ok(())
+    }
+
+    pub fn reload_wallpaper(&mut self) -> Result<()> {
+        let g = &self.geo;
+        let pad = g.px(STRIP_MARGIN);
+        self.strip_rect = RECT {
+            left: (g.window.left - pad).max(g.monitor.left),
+            top: (g.window.top - pad).max(g.monitor.top),
+            right: (g.window.right + pad).min(g.monitor.right),
+            bottom: (g.window.bottom + pad).min(g.monitor.bottom),
+        };
+        let strip = wallpaper::load(g.monitor, self.strip_rect);
+        self.glass.set_strip(&self.dev, &strip)?;
+        self.render_glass()?;
+        self.dev.trim();
+        Ok(())
+    }
+
+    fn render_glass(&self) -> Result<()> {
+        let g = &self.geo;
+        let s = g.scale;
+        let params = Params {
+            window_size: [
+                (g.window.right - g.window.left) as f32,
+                (g.window.bottom - g.window.top) as f32,
+            ],
+            pill_origin: [g.pill.left as f32, g.pill.top as f32],
+            pill_size: [
+                (g.pill.right - g.pill.left) as f32,
+                (g.pill.bottom - g.pill.top) as f32,
+            ],
+            strip_origin: [
+                (self.strip_rect.left - g.window.left) as f32,
+                (self.strip_rect.top - g.window.top) as f32,
+            ],
+            strip_size: [
+                (self.strip_rect.right - self.strip_rect.left) as f32,
+                (self.strip_rect.bottom - self.strip_rect.top) as f32,
+            ],
+            radius: RADIUS * s,
+            bevel: BEVEL * s,
+            tint: TINT,
+            refraction: REFRACTION * s,
+            blur_lod: (BLUR * s).log2().max(0.0),
+            scale: s,
+            debug_mode: (self.debug == DebugView::Passthrough) as u32,
+        };
+        self.glass
+            .render(&self.dev, &params, self.debug == DebugView::Clear)
+    }
+
+    pub fn widget_count(&self) -> usize {
+        self.bar.len()
+    }
+
+    pub fn next_wake(&self, index: usize) -> Option<Wake> {
+        self.bar.next_wake(index)
+    }
+
+    pub fn wake_widget(&mut self, index: usize) -> Result<()> {
+        if self.bar.wake(index)? {
+            self.place_highlight()?;
+        }
+        Ok(())
+    }
+
+    // Used after anything that makes every widget stale at once: waking from
+    // sleep, a clock change, leaving a fullscreen app.
+    pub fn refresh_widgets(&mut self) -> Result<()> {
+        self.bar.refresh_all()?;
+        self.place_highlight()
+    }
+
+    // `x` and `y` are window pixels. Returns the widget that took the click.
+    pub fn click(&mut self, x: i32, y: i32) -> Result<Option<usize>> {
+        let Some(index) = self.widget_at(x, y) else {
+            return Ok(None);
+        };
+        if self.bar.click(index)? {
+            self.place_highlight()?;
+        }
+        Ok(Some(index))
+    }
+
+    fn hover_rect(&self, index: usize) -> RECT {
+        let r = self.bar.rect(index);
+        let (outset, inset) = (self.geo.px(HOVER_OUTSET), self.geo.px(HOVER_INSET));
+        RECT {
+            left: r.left - outset,
+            top: r.top + inset,
+            right: r.right + outset,
+            bottom: r.bottom - inset,
+        }
+    }
+
+    fn widget_at(&self, x: i32, y: i32) -> Option<usize> {
+        (0..self.bar.len()).find(|&index| {
+            let r = self.hover_rect(index);
+            x >= r.left && x < r.right && y >= r.top && y < r.bottom
+        })
+    }
+
+    // Keeps the highlight glued to its widget when a relayout moves or
+    // resizes it under the pointer.
+    fn place_highlight(&self) -> Result<()> {
+        let Some(index) = self.hovered else {
+            return Ok(());
+        };
+        let r = self.hover_rect(index);
+        let size = Vector2 {
+            X: (r.right - r.left) as f32,
+            Y: (r.bottom - r.top) as f32,
+        };
+        let corner = 10.0 * self.geo.scale;
+        self.highlight.SetOffset(Vector3 {
+            X: r.left as f32,
+            Y: r.top as f32,
+            Z: 0.0,
+        })?;
+        self.highlight.SetSize(size)?;
+        self.highlight_shape.SetSize(size)?;
+        self.highlight_shape.SetCornerRadius(Vector2 {
+            X: corner,
+            Y: corner,
+        })
+    }
+
+    fn fade(&self, visual: &SpriteVisual, to: f32, duration_ms: u64) -> Result<()> {
+        let animation = self.dev.compositor.CreateScalarKeyFrameAnimation()?;
+        animation.InsertKeyFrame(1.0, to)?;
+        animation.SetDuration(ms(duration_ms))?;
+        visual.StartAnimation(h!("Opacity"), &animation)
+    }
+
+    // `point` is in window pixels, or None when the pointer has left the dock.
+    pub fn hover(&mut self, point: Option<(i32, i32)>) -> Result<()> {
+        let over = point.and_then(|(x, y)| self.widget_at(x, y));
+        if over == self.hovered {
+            return Ok(());
+        }
+        self.hovered = over;
+        match over {
+            Some(_) => {
+                self.place_highlight()?;
+                self.fade(&self.highlight, 1.0, 110)
+            }
+            None => self.fade(&self.highlight, 0.0, 220),
+        }
+    }
+
+    // Both animations run inside the system compositor, not on our thread.
+    pub fn play_intro(&self) -> Result<()> {
+        let c = &self.dev.compositor;
+        let ease = c.CreateCubicBezierEasingFunction(
+            Vector2 { X: 0.16, Y: 1.0 },
+            Vector2 { X: 0.3, Y: 1.0 },
+        )?;
+
+        let fade = c.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrame(0.0, 0.0)?;
+        fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+        fade.SetDuration(ms(420))?;
+        self.root.StartAnimation(h!("Opacity"), &fade)?;
+
+        let rise = c.CreateVector3KeyFrameAnimation()?;
+        rise.InsertKeyFrame(
+            0.0,
+            Vector3 {
+                X: 0.0,
+                Y: 10.0 * self.geo.scale,
+                Z: 0.0,
+            },
+        )?;
+        rise.InsertKeyFrameWithEasingFunction(
+            1.0,
+            Vector3 {
+                X: 0.0,
+                Y: 0.0,
+                Z: 0.0,
+            },
+            &ease,
+        )?;
+        rise.SetDuration(ms(520))?;
+        self.content.StartAnimation(h!("Offset"), &rise)
+    }
+}
