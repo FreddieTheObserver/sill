@@ -3,10 +3,17 @@ use windows::{
     Networking::Connectivity::{
         NetworkConnectivityLevel, NetworkInformation, NetworkStatusChangedEventHandler,
     },
+    Win32::{
+        Foundation::HWND,
+        UI::{
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::{GetClassNameW, GetForegroundWindow},
+        },
+    },
     core::w,
 };
 
-use super::{Signal, Wake, Widget, launch};
+use super::{Click, Signal, Wake, Widget, launch};
 use crate::bar::{
     Notifier,
     element::{Element, glyph},
@@ -120,8 +127,45 @@ impl Widget for Network {
         signal == Signal::Network
     }
 
-    fn on_click(&mut self, _target: u32) {
-        launch(w!("ms-availablenetworks:"));
+    // The network list opens inside Quick settings. The dock never takes the
+    // focus, so clicking it leaves the panel open; a second click closes it,
+    // as on the taskbar.
+    fn on_click(&mut self, click: Click) {
+        if is_quick_settings(HWND(click.front as _)) {
+            close_quick_settings();
+        } else {
+            launch(w!("ms-availablenetworks:"));
+        }
+    }
+}
+
+fn is_quick_settings(window: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..length]) == "ControlCenterWindow"
+}
+
+// Escape closes the panel. It is only sent while the panel is still in front,
+// so it can never reach an app.
+fn close_quick_settings() {
+    if !is_quick_settings(unsafe { GetForegroundWindow() }) {
+        return;
+    }
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_ESCAPE,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        SendInput(
+            &[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)],
+            size_of::<INPUT>() as i32,
+        );
     }
 }
 

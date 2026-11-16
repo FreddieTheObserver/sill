@@ -4,7 +4,7 @@ use windows::{
     core::{HSTRING, PCWSTR, PWSTR, w},
 };
 
-use super::{Signal, Wake, Widget, launch};
+use super::{Click, Signal, Wake, Widget, launch};
 use crate::{
     bar::{
         Notifier,
@@ -163,8 +163,8 @@ impl Widget for Privacy {
         signal == Signal::Privacy
     }
 
-    fn on_click(&mut self, target: u32) {
-        if let Some(kind) = self.kinds.get(target as usize) {
+    fn on_click(&mut self, click: Click) {
+        if let Some(kind) = self.kinds.get(click.target as usize) {
             launch(kind.settings);
         }
     }

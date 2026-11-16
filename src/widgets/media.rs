@@ -9,7 +9,7 @@ use windows::{
     core::{IUnknown, Interface, Result},
 };
 
-use super::{Signal, Wake, Widget};
+use super::{Click, Signal, Wake, Widget};
 use crate::bar::{
     Notifier,
     element::{Element, Tone, button, glyph, label, nothing, row, text, value},
@@ -118,8 +118,8 @@ impl Widget for Media {
         signal == Signal::Media
     }
 
-    fn on_click(&mut self, target: u32) {
-        let _ = self.jobs.send(Job::Press(target));
+    fn on_click(&mut self, click: Click) {
+        let _ = self.jobs.send(Job::Press(click.target));
     }
 }
 

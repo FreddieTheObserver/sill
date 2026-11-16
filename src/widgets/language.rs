@@ -1,7 +1,7 @@
 use std::time::Duration;
 use windows::{
     Win32::{
-        Foundation::{LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, WPARAM},
         Globalization::{GetLocaleInfoEx, LCIDToLocaleName, LOCALE_SISO639LANGNAME2},
         UI::{
             Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList},
@@ -14,12 +14,14 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{Signal, Wake, Widget};
+use super::{Click, Signal, Wake, Widget};
 use crate::bar::element::{Element, nothing, text, value};
 
 // The shell's language hint does not reach us for every switch, so a check
 // this cheap backs it up.
 const CHECK: Duration = Duration::from_secs(1);
+// The app switches keyboards a moment after it is asked to.
+const AFTER_SWITCH: Duration = Duration::from_millis(150);
 // From winnls.h.
 const LOCALE_NAME_MAX_LENGTH: usize = 85;
 
@@ -29,6 +31,7 @@ pub struct Language {
     layouts: usize,
     layout: isize,
     name: String,
+    switched: bool,
 }
 
 impl Language {
@@ -37,6 +40,7 @@ impl Language {
             layouts: 0,
             layout: 0,
             name: String::new(),
+            switched: false,
         }
     }
 }
@@ -64,6 +68,7 @@ fn language_code(layout: isize) -> String {
 
 impl Widget for Language {
     fn update(&mut self) {
+        self.switched = false;
         unsafe {
             self.layouts = GetKeyboardLayoutList(None).max(0) as usize;
             let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
@@ -83,23 +88,26 @@ impl Widget for Language {
     }
 
     fn next_wake(&self) -> Option<Wake> {
-        Some(Wake::every(CHECK))
+        Some(if self.switched {
+            Wake::exactly_in(AFTER_SWITCH)
+        } else {
+            Wake::every(CHECK)
+        })
     }
 
     fn listens(&self, signal: Signal) -> bool {
         matches!(signal, Signal::Windows | Signal::Language)
     }
 
-    // The dock never takes focus, so the app in front is still the one the
-    // user was typing in.
-    fn on_click(&mut self, _target: u32) {
+    fn on_click(&mut self, click: Click) {
         unsafe {
             let _ = PostMessageW(
-                Some(GetForegroundWindow()),
+                Some(HWND(click.front as _)),
                 WM_INPUTLANGCHANGEREQUEST,
                 WPARAM(0),
                 LPARAM(HKL_NEXT as isize),
             );
         }
+        self.switched = true;
     }
 }

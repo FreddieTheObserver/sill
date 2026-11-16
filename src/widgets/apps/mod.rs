@@ -4,7 +4,7 @@ mod pinned;
 use std::collections::HashMap;
 use windows::core::HSTRING;
 
-use super::{Signal, Wake, Widget, launch};
+use super::{Click, Signal, Wake, Widget, launch};
 use crate::bar::element::{Element, Tone, button, column, icon, pill, row};
 use open_windows::Identity;
 use pinned::Pinned;
@@ -106,8 +106,8 @@ impl Widget for Apps {
         signal == Signal::Windows
     }
 
-    fn on_click(&mut self, target: u32) {
-        let Some(group) = self.groups.get(target as usize) else {
+    fn on_click(&mut self, click: Click) {
+        let Some(group) = self.groups.get(click.target as usize) else {
             return;
         };
         let foreground = open_windows::foreground();

@@ -11,7 +11,7 @@ use windows::{
     core::{PCWSTR, Result, implement},
 };
 
-use super::{Signal, Wake, Widget};
+use super::{Click, Signal, Wake, Widget};
 use crate::bar::{
     Notifier,
     element::{Element, glyph, label, nothing, row, text, value},
@@ -138,7 +138,7 @@ impl Widget for Volume {
         signal == Signal::Audio
     }
 
-    fn on_click(&mut self, _target: u32) {
+    fn on_click(&mut self, _click: Click) {
         let Some(endpoint) = &self.endpoint else {
             return;
         };

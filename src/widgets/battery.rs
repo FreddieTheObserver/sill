@@ -11,7 +11,7 @@ use windows::{
     core::w,
 };
 
-use super::{Signal, Wake, Widget, launch};
+use super::{Click, Signal, Wake, Widget, launch};
 use crate::bar::{
     Notifier,
     element::{Element, glyph, nothing, row, text, value},
@@ -101,7 +101,7 @@ impl Widget for Battery {
         signal == Signal::Power
     }
 
-    fn on_click(&mut self, _target: u32) {
+    fn on_click(&mut self, _click: Click) {
         launch(w!("ms-settings:batterysaver"));
     }
 }

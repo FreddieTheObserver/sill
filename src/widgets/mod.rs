@@ -30,9 +30,7 @@ pub trait Widget {
     // event-driven.
     fn next_wake(&self) -> Option<Wake>;
 
-    // `target` is the id of the button that was clicked, or 0 for a widget
-    // that declares no buttons of its own.
-    fn on_click(&mut self, _target: u32) {}
+    fn on_click(&mut self, _click: Click) {}
 
     // Positive `notches` is away from the user. Touchpads send fractions.
     fn on_scroll(&mut self, _target: u32, _notches: f32) {}
@@ -41,6 +39,16 @@ pub trait Widget {
     fn listens(&self, _signal: Signal) -> bool {
         false
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Click {
+    // The id of the button that was clicked, or 0 for a widget that declares
+    // no buttons of its own.
+    pub target: u32,
+    // The window that was in front when the mouse button went down. The dock
+    // never takes the focus, so this is the app or panel the user had open.
+    pub front: isize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

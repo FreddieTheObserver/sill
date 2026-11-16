@@ -22,7 +22,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::{
     gfx::Devices,
-    widgets::{Section, Signal, Wake, Widget},
+    widgets::{Click, Section, Signal, Wake, Widget},
 };
 use canvas::Canvas;
 use element::{Element, Role, Span, Tone};
@@ -665,8 +665,9 @@ impl Bar {
         self.resync(index)
     }
 
-    pub fn click(&mut self, target: Target) -> Result<bool> {
-        self.act(target, |widget, id| widget.on_click(id))
+    // `front` is the window that was in front when the button went down.
+    pub fn click(&mut self, target: Target, front: isize) -> Result<bool> {
+        self.act(target, |widget, id| widget.on_click(Click { target: id, front }))
     }
 
     pub fn scroll(&mut self, target: Target, notches: f32) -> Result<bool> {

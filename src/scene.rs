@@ -260,11 +260,11 @@ impl Scene {
     }
 
     // `x` and `y` are window pixels. Returns the widget that took the click.
-    pub fn click(&mut self, x: i32, y: i32) -> Result<Option<usize>> {
+    pub fn click(&mut self, x: i32, y: i32, front: isize) -> Result<Option<usize>> {
         let Some(target) = self.bar.region_at(x, y) else {
             return Ok(None);
         };
-        if self.bar.click(target)? {
+        if self.bar.click(target, front)? {
             self.aim_highlight()?;
         }
         Ok(Some(target.0))

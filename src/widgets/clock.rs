@@ -4,7 +4,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use super::{Wake, Widget};
+use super::{Click, Wake, Widget};
 use crate::bar::element::{Element, label, text, value};
 
 // Date and time in the user's own regional format. Click to show seconds.
@@ -81,7 +81,7 @@ impl Widget for Clock {
         Some(Wake::exactly_in(Duration::from_millis(remaining + 20)))
     }
 
-    fn on_click(&mut self, _target: u32) {
+    fn on_click(&mut self, _click: Click) {
         self.seconds = !self.seconds;
         self.update();
     }

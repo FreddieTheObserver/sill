@@ -4,7 +4,7 @@ use windows::{
     core::w,
 };
 
-use super::{Wake, Widget, launch};
+use super::{Click, Wake, Widget, launch};
 use crate::bar::element::{Element, label, row, spark, text, value};
 
 const HISTORY: usize = 30;
@@ -70,7 +70,7 @@ impl Widget for Cpu {
         Some(Wake::every(Duration::from_secs(1)))
     }
 
-    fn on_click(&mut self, _target: u32) {
+    fn on_click(&mut self, _click: Click) {
         launch(w!("taskmgr.exe"));
     }
 }

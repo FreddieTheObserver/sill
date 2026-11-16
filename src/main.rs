@@ -185,6 +185,8 @@ struct App {
     fullscreen: bool,
     window_rect: RECT,
     tracking_mouse: bool,
+    // The window in front at the last mouse down, before anything could close.
+    front_at_press: isize,
     stopped: bool,
 }
 
@@ -241,6 +243,7 @@ impl App {
             fullscreen: false,
             window_rect: RECT::default(),
             tracking_mouse: false,
+            front_at_press: 0,
             stopped: false,
         })
     }
@@ -526,12 +529,15 @@ impl App {
             }
             WM_TIMECHANGE => self.refresh_widgets(),
             WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC => self.refresh_widgets(),
+            WM_LBUTTONDOWN => {
+                self.front_at_press = unsafe { GetForegroundWindow() }.0 as isize;
+            }
             WM_LBUTTONUP => {
                 let (x, y) = (
                     (lparam.0 & 0xFFFF) as i16 as i32,
                     ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 );
-                match self.scene.click(x, y) {
+                match self.scene.click(x, y, self.front_at_press) {
                     // A click can change how often the widget wants to wake.
                     Ok(Some(index)) => self.arm_widget(index),
                     Ok(None) => {}
