@@ -1,3 +1,4 @@
+mod apps;
 mod clock;
 mod cpu;
 
@@ -19,7 +20,20 @@ pub trait Widget {
     // event-driven.
     fn next_wake(&self) -> Option<Wake>;
 
-    fn on_click(&mut self) {}
+    // `target` is the id of the button that was clicked, or 0 for a widget
+    // that declares no buttons of its own.
+    fn on_click(&mut self, _target: u32) {}
+
+    // Whether `update` should also run when this happens in the system.
+    fn listens(&self, _signal: Signal) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Signal {
+    // A window was opened, closed or brought to the front.
+    Windows,
 }
 
 pub struct Wake {
@@ -55,6 +69,7 @@ pub enum Section {
 pub fn default_set() -> Vec<(Section, Box<dyn Widget>)> {
     vec![
         (Section::Start, Box::new(cpu::Cpu::new())),
+        (Section::Center, Box::new(apps::Apps::new())),
         (Section::End, Box::new(clock::Clock::new())),
     ]
 }

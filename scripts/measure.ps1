@@ -7,7 +7,8 @@ param(
     [string]$Edge = "bottom",
     [int]$IdleMs = 6000,
     [int]$WarmupMs = 3500,
-    [switch]$Kill
+    [switch]$Kill,
+    [switch]$NoShot
 )
 
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -56,7 +57,7 @@ try {
     if ($p.HasExited) { "dock exited early with code $($p.ExitCode)" }
     else {
         "running: $([Native]::Desktop())"
-        Capture $Shot
+        if (-not $NoShot) { Capture $Shot }
         $cpu0 = $p.TotalProcessorTime; $t0 = Get-Date
         Start-Sleep -Milliseconds $IdleMs
         $p.Refresh()

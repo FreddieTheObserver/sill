@@ -74,7 +74,7 @@ impl Widget for Cpu {
         Some(Wake::every(Duration::from_secs(1)))
     }
 
-    fn on_click(&mut self) {
+    fn on_click(&mut self, _target: u32) {
         unsafe {
             ShellExecuteW(
                 None,

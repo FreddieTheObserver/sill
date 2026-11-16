@@ -15,6 +15,8 @@ pub struct Devices {
     pub ctx: ID3D11DeviceContext,
     pub dxgi_factory: IDXGIFactory2,
     pub dwrite: IDWriteFactory,
+    // Only for creating bitmaps; all drawing goes through canvases.
+    pub d2d: ID2D1DeviceContext,
     pub compositor: Compositor,
     pub comp_gfx: CompositionGraphicsDevice,
     dxgi_device: IDXGIDevice3,
@@ -66,18 +68,20 @@ impl Devices {
 
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d2d = d2d_factory.CreateDevice(&dxgi_device)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let d2d = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
             let compositor = Compositor::new()?;
             let comp_gfx = compositor
                 .cast::<ICompositorInterop>()?
-                .CreateGraphicsDevice(&d2d)?;
+                .CreateGraphicsDevice(&d2d_device)?;
             Ok(Self {
                 d3d,
                 ctx,
                 dxgi_factory,
                 dwrite,
+                d2d,
                 compositor,
                 comp_gfx,
                 dxgi_device,

@@ -14,11 +14,11 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::{
     DebugView, Renderer,
-    bar::Bar,
+    bar::{Bar, Notifier, Target},
     gfx::Devices,
     glass::{Glass, Params},
     wallpaper,
-    widgets::{Section, Wake, Widget},
+    widgets::{Section, Signal, Wake, Widget},
 };
 
 // Layout, in device-independent pixels.
@@ -30,8 +30,7 @@ const REFRACTION: f32 = 16.0;
 const BLUR: f32 = 2.2;
 const STRIP_MARGIN: f32 = 28.0;
 const TINT: [f32; 4] = [0.015, 0.015, 0.02, 0.30];
-const HOVER_OUTSET: f32 = 10.0;
-const HOVER_INSET: f32 = 6.0;
+const HOVER_RADIUS: f32 = 9.0;
 
 #[derive(Default)]
 struct Geometry {
@@ -59,7 +58,10 @@ pub struct Scene {
     bar: Bar,
     geo: Geometry,
     strip_rect: RECT,
-    hovered: Option<usize>,
+    // Last known pointer position in window pixels, kept so the highlight can
+    // be re-aimed when a relayout moves things under a still pointer.
+    pointer: Option<(i32, i32)>,
+    hovered: Option<Target>,
     debug: DebugView,
 }
 
@@ -73,6 +75,7 @@ impl Scene {
         renderer: Renderer,
         debug: DebugView,
         widgets: Vec<(Section, Box<dyn Widget>)>,
+        notifier: Notifier,
     ) -> Result<Self> {
         let dev = Devices::new(renderer)?;
         let c = &dev.compositor;
@@ -96,7 +99,7 @@ impl Scene {
         let highlight_shape = c.CreateRoundedRectangleGeometry()?;
         highlight.SetClip(&c.CreateGeometricClipWithGeometry(&highlight_shape)?)?;
 
-        let bar = Bar::new(&dev, widgets)?;
+        let bar = Bar::new(&dev, widgets, notifier)?;
 
         let layers = root.Children()?;
         layers.InsertAtTop(&glass.visual)?;
@@ -116,6 +119,7 @@ impl Scene {
             bar,
             geo: Geometry::default(),
             strip_rect: RECT::default(),
+            pointer: None,
             hovered: None,
             debug,
         })
@@ -149,7 +153,7 @@ impl Scene {
 
         self.reload_wallpaper()?;
         self.bar.set_area(&self.dev, self.geo.pill, scale)?;
-        self.place_highlight()?;
+        self.aim_highlight()?;
         self.dev.trim();
         Ok(())
     }
@@ -211,9 +215,13 @@ impl Scene {
         self.bar.next_wake(index)
     }
 
+    pub fn listens(&self, signal: Signal) -> bool {
+        self.bar.listens(signal)
+    }
+
     pub fn wake_widget(&mut self, index: usize) -> Result<()> {
         if self.bar.wake(index)? {
-            self.place_highlight()?;
+            self.aim_highlight()?;
         }
         Ok(())
     }
@@ -221,62 +229,35 @@ impl Scene {
     // Used after anything that makes every widget stale at once: waking from
     // sleep, a clock change, leaving a fullscreen app.
     pub fn refresh_widgets(&mut self) -> Result<()> {
-        self.bar.refresh_all()?;
-        self.place_highlight()
+        if self.bar.refresh_all()? {
+            self.aim_highlight()?;
+        }
+        Ok(())
+    }
+
+    pub fn signal(&mut self, signal: Signal) -> Result<()> {
+        if self.bar.signal(signal)? {
+            self.aim_highlight()?;
+        }
+        Ok(())
+    }
+
+    pub fn icons_ready(&mut self) -> Result<()> {
+        if self.bar.icons_arrived()? {
+            self.dev.trim();
+        }
+        Ok(())
     }
 
     // `x` and `y` are window pixels. Returns the widget that took the click.
     pub fn click(&mut self, x: i32, y: i32) -> Result<Option<usize>> {
-        let Some(index) = self.widget_at(x, y) else {
+        let Some(target) = self.bar.region_at(x, y) else {
             return Ok(None);
         };
-        if self.bar.click(index)? {
-            self.place_highlight()?;
+        if self.bar.click(target)? {
+            self.aim_highlight()?;
         }
-        Ok(Some(index))
-    }
-
-    fn hover_rect(&self, index: usize) -> RECT {
-        let r = self.bar.rect(index);
-        let (outset, inset) = (self.geo.px(HOVER_OUTSET), self.geo.px(HOVER_INSET));
-        RECT {
-            left: r.left - outset,
-            top: r.top + inset,
-            right: r.right + outset,
-            bottom: r.bottom - inset,
-        }
-    }
-
-    fn widget_at(&self, x: i32, y: i32) -> Option<usize> {
-        (0..self.bar.len()).find(|&index| {
-            let r = self.hover_rect(index);
-            x >= r.left && x < r.right && y >= r.top && y < r.bottom
-        })
-    }
-
-    // Keeps the highlight glued to its widget when a relayout moves or
-    // resizes it under the pointer.
-    fn place_highlight(&self) -> Result<()> {
-        let Some(index) = self.hovered else {
-            return Ok(());
-        };
-        let r = self.hover_rect(index);
-        let size = Vector2 {
-            X: (r.right - r.left) as f32,
-            Y: (r.bottom - r.top) as f32,
-        };
-        let corner = 10.0 * self.geo.scale;
-        self.highlight.SetOffset(Vector3 {
-            X: r.left as f32,
-            Y: r.top as f32,
-            Z: 0.0,
-        })?;
-        self.highlight.SetSize(size)?;
-        self.highlight_shape.SetSize(size)?;
-        self.highlight_shape.SetCornerRadius(Vector2 {
-            X: corner,
-            Y: corner,
-        })
+        Ok(Some(target.0))
     }
 
     fn fade(&self, visual: &SpriteVisual, to: f32, duration_ms: u64) -> Result<()> {
@@ -288,18 +269,40 @@ impl Scene {
 
     // `point` is in window pixels, or None when the pointer has left the dock.
     pub fn hover(&mut self, point: Option<(i32, i32)>) -> Result<()> {
-        let over = point.and_then(|(x, y)| self.widget_at(x, y));
-        if over == self.hovered {
-            return Ok(());
-        }
-        self.hovered = over;
-        match over {
-            Some(_) => {
-                self.place_highlight()?;
-                self.fade(&self.highlight, 1.0, 110)
+        self.pointer = point;
+        self.aim_highlight()
+    }
+
+    // Puts the highlight on whatever is under the pointer right now. Called
+    // on pointer moves and after every relayout, since either can change it.
+    fn aim_highlight(&mut self) -> Result<()> {
+        let over = self.pointer.and_then(|(x, y)| self.bar.region_at(x, y));
+        let Some(r) = over.and_then(|target| self.bar.region_rect(target)) else {
+            if self.hovered.take().is_some() {
+                self.fade(&self.highlight, 0.0, 220)?;
             }
-            None => self.fade(&self.highlight, 0.0, 220),
+            return Ok(());
+        };
+        let size = Vector2 {
+            X: (r.right - r.left) as f32,
+            Y: (r.bottom - r.top) as f32,
+        };
+        let corner = HOVER_RADIUS * self.geo.scale;
+        self.highlight.SetOffset(Vector3 {
+            X: r.left as f32,
+            Y: r.top as f32,
+            Z: 0.0,
+        })?;
+        self.highlight.SetSize(size)?;
+        self.highlight_shape.SetSize(size)?;
+        self.highlight_shape.SetCornerRadius(Vector2 {
+            X: corner,
+            Y: corner,
+        })?;
+        if self.hovered.replace(over.unwrap()).is_none() {
+            self.fade(&self.highlight, 1.0, 110)?;
         }
+        Ok(())
     }
 
     // Both animations run inside the system compositor, not on our thread.

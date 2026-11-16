@@ -1,15 +1,20 @@
 mod canvas;
 pub mod element;
+mod icons;
 
 use taffy::prelude::*;
 use windows::{
     UI::Composition::ContainerVisual,
     Win32::{
-        Foundation::{E_FAIL, RECT},
+        Foundation::{E_FAIL, HWND, LPARAM, RECT, WPARAM},
         Graphics::{
-            Direct2D::{Common::D2D1_COLOR_F, *},
+            Direct2D::{
+                Common::{D2D_RECT_F, D2D1_COLOR_F},
+                *,
+            },
             DirectWrite::*,
         },
+        UI::WindowsAndMessaging::PostMessageW,
     },
     core::{Error, Result, w},
 };
@@ -17,10 +22,11 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::{
     gfx::Devices,
-    widgets::{Section, Wake, Widget},
+    widgets::{Section, Signal, Wake, Widget},
 };
 use canvas::Canvas;
-use element::{Element, Role, Span};
+use element::{Element, Role, Span, Tone};
+use icons::Icons;
 
 // Layout, in device-independent pixels.
 const PADDING: f32 = 18.0;
@@ -28,6 +34,9 @@ const WIDGET_GAP: f32 = 26.0;
 const VALUE_SIZE: f32 = 13.5;
 const LABEL_SIZE: f32 = 12.0;
 const SPARK_SIZE: (f32, f32) = (46.0, 16.0);
+// How far a whole-widget hover region reaches past the widget's own box.
+const REGION_OUTSET: f32 = 10.0;
+const REGION_INSET: f32 = 6.0;
 
 const BRIGHT: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 1.0,
@@ -41,13 +50,40 @@ const DIM: D2D1_COLOR_F = D2D1_COLOR_F {
     b: 1.0,
     a: 0.62,
 };
+const FAINT: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.16,
+};
+
+// How a worker thread tells the window that results are waiting.
+#[derive(Clone, Copy)]
+pub struct Notifier {
+    pub hwnd: isize,
+    pub message: u32,
+}
+
+impl Notifier {
+    pub fn notify(&self) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.hwnd as _)),
+                self.message,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
 
 fn lay<T>(result: std::result::Result<T, taffy::TaffyError>) -> Result<T> {
     result.map_err(|e| Error::new(E_FAIL, format!("layout: {e}")))
 }
 
-// An element with its text already shaped and every leaf already measured, in
-// physical pixels. Built once per view change and reused for layout and paint.
+// An element with its text already shaped, its icons looked up and every leaf
+// measured, in physical pixels. Built once per view change and reused for
+// layout and paint.
 enum Prepared {
     Text {
         layout: IDWriteTextLayout,
@@ -59,9 +95,23 @@ enum Prepared {
         capacity: usize,
         size: (f32, f32),
     },
-    Row {
+    Icon {
+        bitmap: Option<ID2D1Bitmap>,
+        size: (f32, f32),
+    },
+    Pill {
+        tone: Tone,
+        size: (f32, f32),
+    },
+    Stack {
+        column: bool,
         gap: f32,
         children: Vec<Prepared>,
+    },
+    Button {
+        id: u32,
+        size: (f32, f32),
+        child: Box<Prepared>,
     },
 }
 
@@ -98,6 +148,10 @@ impl Typeset {
                 scale,
             })
         }
+    }
+
+    fn px(&self, dip: f32) -> f32 {
+        (dip * self.scale).round()
     }
 
     fn shape(
@@ -138,37 +192,71 @@ impl Typeset {
             Ok((layout, labels, size))
         }
     }
+}
 
-    fn prepare(&self, element: &Element) -> Result<Prepared> {
-        Ok(match element {
-            Element::Text { spans, widest } => {
-                let (layout, labels, mut size) = self.shape(spans)?;
-                if !widest.is_empty() {
-                    size.0 = size.0.max(self.shape(widest)?.2.0);
-                }
-                Prepared::Text {
-                    layout,
-                    labels,
-                    size,
-                }
+fn prepare(typeset: &Typeset, icons: &mut Icons, element: &Element) -> Result<Prepared> {
+    let mut children = |list: &[Element]| -> Result<Vec<Prepared>> {
+        list.iter().map(|c| prepare(typeset, icons, c)).collect()
+    };
+    Ok(match element {
+        Element::Text { spans, widest } => {
+            let (layout, labels, mut size) = typeset.shape(spans)?;
+            if !widest.is_empty() {
+                size.0 = size.0.max(typeset.shape(widest)?.2.0);
             }
-            Element::Spark { values, capacity } => Prepared::Spark {
-                values: values.clone(),
-                capacity: (*capacity).max(2),
-                size: (
-                    (SPARK_SIZE.0 * self.scale).round(),
-                    (SPARK_SIZE.1 * self.scale).round(),
-                ),
-            },
-            Element::Row { gap, children } => Prepared::Row {
-                gap: (gap * self.scale).round(),
-                children: children
-                    .iter()
-                    .map(|c| self.prepare(c))
-                    .collect::<Result<_>>()?,
-            },
-        })
-    }
+            Prepared::Text {
+                layout,
+                labels,
+                size,
+            }
+        }
+        Element::Spark { values, capacity } => Prepared::Spark {
+            values: values.clone(),
+            capacity: (*capacity).max(2),
+            size: (typeset.px(SPARK_SIZE.0), typeset.px(SPARK_SIZE.1)),
+        },
+        Element::Row {
+            gap,
+            children: list,
+        } => Prepared::Stack {
+            column: false,
+            gap: typeset.px(*gap),
+            children: children(list)?,
+        },
+        Element::Column {
+            gap,
+            children: list,
+        } => Prepared::Stack {
+            column: true,
+            gap: typeset.px(*gap),
+            children: children(list)?,
+        },
+        Element::Icon { source, size } => {
+            let side = typeset.px(*size);
+            Prepared::Icon {
+                bitmap: icons.get(source, side as u32),
+                size: (side, side),
+            }
+        }
+        Element::Pill {
+            width,
+            height,
+            tone,
+        } => Prepared::Pill {
+            tone: *tone,
+            size: (typeset.px(*width), typeset.px(*height)),
+        },
+        Element::Button {
+            id,
+            width,
+            height,
+            child,
+        } => Prepared::Button {
+            id: *id,
+            size: (typeset.px(*width), typeset.px(*height)),
+            child: Box::new(prepare(typeset, icons, child)?),
+        },
+    })
 }
 
 fn fixed(size: (f32, f32)) -> Style {
@@ -184,10 +272,15 @@ fn fixed(size: (f32, f32)) -> Style {
 
 fn build(tree: &mut TaffyTree<()>, prepared: &Prepared) -> Result<NodeId> {
     match prepared {
-        Prepared::Text { size, .. } | Prepared::Spark { size, .. } => {
-            lay(tree.new_leaf(fixed(*size)))
-        }
-        Prepared::Row { gap, children } => {
+        Prepared::Text { size, .. }
+        | Prepared::Spark { size, .. }
+        | Prepared::Icon { size, .. }
+        | Prepared::Pill { size, .. } => lay(tree.new_leaf(fixed(*size))),
+        Prepared::Stack {
+            column,
+            gap,
+            children,
+        } => {
             let nodes = children
                 .iter()
                 .map(|c| build(tree, c))
@@ -195,16 +288,32 @@ fn build(tree: &mut TaffyTree<()>, prepared: &Prepared) -> Result<NodeId> {
             lay(tree.new_with_children(
                 Style {
                     display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
+                    flex_direction: if *column {
+                        FlexDirection::Column
+                    } else {
+                        FlexDirection::Row
+                    },
                     align_items: AlignItems::CENTER,
                     flex_shrink: 0.0,
                     gap: Size {
                         width: length(*gap),
-                        height: zero(),
+                        height: length(*gap),
                     },
                     ..Default::default()
                 },
                 &nodes,
+            ))
+        }
+        Prepared::Button { size, child, .. } => {
+            let node = build(tree, child)?;
+            lay(tree.new_with_children(
+                Style {
+                    display: Display::Flex,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::CENTER,
+                    ..fixed(*size)
+                },
+                &[node],
             ))
         }
     }
@@ -219,27 +328,42 @@ struct Placed<'a> {
     leaf: &'a Prepared,
 }
 
+// A part of a widget that can be hovered and clicked, in window pixels.
+#[derive(Clone, Copy)]
+struct Region {
+    id: u32,
+    rect: RECT,
+}
+
 fn place<'a>(
     tree: &TaffyTree<()>,
     node: NodeId,
     prepared: &'a Prepared,
     origin: (f32, f32),
-    out: &mut Vec<Placed<'a>>,
+    leaves: &mut Vec<Placed<'a>>,
+    buttons: &mut Vec<(u32, [f32; 4])>,
 ) -> Result<()> {
     let layout = lay(tree.layout(node))?;
     let (x, y) = (origin.0 + layout.location.x, origin.1 + layout.location.y);
+    let (width, height) = (layout.size.width, layout.size.height);
     match prepared {
-        Prepared::Row { children, .. } => {
+        Prepared::Stack { children, .. } => {
             let nodes = lay(tree.children(node))?;
             for (child_node, child) in nodes.into_iter().zip(children) {
-                place(tree, child_node, child, (x, y), out)?;
+                place(tree, child_node, child, (x, y), leaves, buttons)?;
             }
         }
-        leaf => out.push(Placed {
+        Prepared::Button { id, child, .. } => {
+            buttons.push((*id, [x, y, width, height]));
+            if let Some(child_node) = lay(tree.children(node))?.first() {
+                place(tree, *child_node, child, (x, y), leaves, buttons)?;
+            }
+        }
+        leaf => leaves.push(Placed {
             x,
             y,
-            width: layout.size.width,
-            height: layout.size.height,
+            width,
+            height,
             leaf,
         }),
     }
@@ -250,7 +374,14 @@ unsafe fn paint(dc: &ID2D1DeviceContext, placed: &[Placed], scale: f32) -> Resul
     unsafe {
         let bright = dc.CreateSolidColorBrush(&BRIGHT, None)?;
         let dim = dc.CreateSolidColorBrush(&DIM, None)?;
+        let faint = dc.CreateSolidColorBrush(&FAINT, None)?;
         for item in placed {
+            let rect = D2D_RECT_F {
+                left: item.x,
+                top: item.y,
+                right: item.x + item.width,
+                bottom: item.y + item.height,
+            };
             match item.leaf {
                 Prepared::Text { layout, labels, .. } => {
                     for range in labels {
@@ -285,7 +416,46 @@ unsafe fn paint(dc: &ID2D1DeviceContext, placed: &[Placed], scale: f32) -> Resul
                         );
                     }
                 }
-                Prepared::Row { .. } => {}
+                Prepared::Icon {
+                    bitmap: Some(bitmap),
+                    ..
+                } => dc.DrawBitmap(
+                    bitmap,
+                    Some(&rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                ),
+                // Shown only until the real icon arrives from the worker.
+                Prepared::Icon { bitmap: None, .. } => {
+                    let radius = item.width * 0.22;
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &faint,
+                    );
+                }
+                Prepared::Pill { tone, .. } => {
+                    let brush = match tone {
+                        Tone::Bright => &bright,
+                        Tone::Dim => &dim,
+                        Tone::Hidden => continue,
+                    };
+                    let radius = item.height / 2.0;
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        brush,
+                    );
+                }
+                Prepared::Stack { .. } | Prepared::Button { .. } => {}
             }
         }
     }
@@ -298,7 +468,7 @@ struct Slot {
     view: Option<Element>,
     prepared: Option<Prepared>,
     canvas: Canvas,
-    rect: RECT,
+    regions: Vec<Region>,
 }
 
 // Hosts the widgets: asks each for its view, lays them all out in three
@@ -307,11 +477,19 @@ pub struct Bar {
     container: ContainerVisual,
     slots: Vec<Slot>,
     typeset: Option<Typeset>,
+    icons: Icons,
     area: RECT,
 }
 
+// A slot index and a region index within it.
+pub type Target = (usize, usize);
+
 impl Bar {
-    pub fn new(dev: &Devices, widgets: Vec<(Section, Box<dyn Widget>)>) -> Result<Self> {
+    pub fn new(
+        dev: &Devices,
+        widgets: Vec<(Section, Box<dyn Widget>)>,
+        notifier: Notifier,
+    ) -> Result<Self> {
         let container = dev.compositor.CreateContainerVisual()?;
         let mut slots = Vec::with_capacity(widgets.len());
         for (section, mut widget) in widgets {
@@ -324,13 +502,14 @@ impl Bar {
                 view: None,
                 prepared: None,
                 canvas,
-                rect: RECT::default(),
+                regions: Vec::new(),
             });
         }
         Ok(Self {
             container,
             slots,
             typeset: None,
+            icons: Icons::new(dev, notifier),
             area: RECT::default(),
         })
     }
@@ -343,12 +522,25 @@ impl Bar {
         self.slots.len()
     }
 
-    pub fn rect(&self, index: usize) -> RECT {
-        self.slots[index].rect
-    }
-
     pub fn next_wake(&self, index: usize) -> Option<Wake> {
         self.slots.get(index)?.widget.next_wake()
+    }
+
+    pub fn listens(&self, signal: Signal) -> bool {
+        self.slots.iter().any(|s| s.widget.listens(signal))
+    }
+
+    pub fn region_at(&self, x: i32, y: i32) -> Option<Target> {
+        self.slots.iter().enumerate().find_map(|(slot, s)| {
+            let region = s.regions.iter().position(|r| {
+                x >= r.rect.left && x < r.rect.right && y >= r.rect.top && y < r.rect.bottom
+            })?;
+            Some((slot, region))
+        })
+    }
+
+    pub fn region_rect(&self, target: Target) -> Option<RECT> {
+        Some(self.slots.get(target.0)?.regions.get(target.1)?.rect)
     }
 
     // `area` is the bar's rectangle in window pixels. Everything is re-shaped
@@ -372,24 +564,60 @@ impl Bar {
         self.resync(index)
     }
 
-    pub fn click(&mut self, index: usize) -> Result<bool> {
-        let Some(slot) = self.slots.get_mut(index) else {
+    pub fn click(&mut self, target: Target) -> Result<bool> {
+        let Some(slot) = self.slots.get_mut(target.0) else {
             return Ok(false);
         };
-        slot.widget.on_click();
-        self.resync(index)
+        let Some(region) = slot.regions.get(target.1) else {
+            return Ok(false);
+        };
+        slot.widget.on_click(region.id);
+        self.resync(target.0)
     }
 
-    pub fn refresh_all(&mut self) -> Result<()> {
+    pub fn refresh_all(&mut self) -> Result<bool> {
+        self.update_where(|_| true)
+    }
+
+    pub fn signal(&mut self, signal: Signal) -> Result<bool> {
+        self.update_where(|widget| widget.listens(signal))
+    }
+
+    // Called when the icon worker reports results: widgets showing icons are
+    // prepared again so placeholders are swapped for the real thing.
+    pub fn icons_arrived(&mut self) -> Result<bool> {
+        if !self.icons.collect() {
+            return Ok(false);
+        }
         let mut changed = vec![false; self.slots.len()];
         for (index, flag) in changed.iter_mut().enumerate() {
-            self.slots[index].widget.update();
-            *flag = self.sync(index, false)?;
+            if self.slots[index]
+                .view
+                .as_ref()
+                .is_some_and(Element::has_icons)
+            {
+                *flag = self.sync(index, true)?;
+            }
         }
         if changed.contains(&true) {
             self.arrange(&changed)?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn update_where(&mut self, wanted: impl Fn(&dyn Widget) -> bool) -> Result<bool> {
+        let mut changed = vec![false; self.slots.len()];
+        for (index, flag) in changed.iter_mut().enumerate() {
+            if wanted(self.slots[index].widget.as_ref()) {
+                self.slots[index].widget.update();
+                *flag = self.sync(index, false)?;
+            }
+        }
+        let any = changed.contains(&true);
+        if any {
+            self.arrange(&changed)?;
+        }
+        Ok(any)
     }
 
     fn resync(&mut self, index: usize) -> Result<bool> {
@@ -402,8 +630,8 @@ impl Bar {
         Ok(true)
     }
 
-    // Asks the widget for its view and re-shapes it only if it differs from
-    // what is already on screen.
+    // Asks the widget for its view and prepares it again only if it differs
+    // from what is already on screen.
     fn sync(&mut self, index: usize, force: bool) -> Result<bool> {
         let Some(typeset) = &self.typeset else {
             return Ok(false);
@@ -413,7 +641,7 @@ impl Bar {
         if !force && slot.view.as_ref() == Some(&view) {
             return Ok(false);
         }
-        slot.prepared = Some(typeset.prepare(&view)?);
+        slot.prepared = Some(prepare(typeset, &mut self.icons, &view)?);
         slot.view = Some(view);
         Ok(true)
     }
@@ -479,7 +707,7 @@ impl Bar {
                         height: percent(1.0),
                     },
                     gap: Size {
-                        width: length((WIDGET_GAP * scale).round()),
+                        width: length(typeset.px(WIDGET_GAP)),
                         height: zero(),
                     },
                     ..Default::default()
@@ -487,7 +715,7 @@ impl Bar {
                 children,
             ))?);
         }
-        let padding = length((PADDING * scale).round());
+        let padding = length(typeset.px(PADDING));
         let root = lay(tree.new_with_children(
             Style {
                 display: Display::Flex,
@@ -508,6 +736,10 @@ impl Bar {
         ))?;
         lay(tree.compute_layout(root, Size::MAX_CONTENT))?;
 
+        let (outset, inset) = (
+            typeset.px(REGION_OUTSET) as i32,
+            typeset.px(REGION_INSET) as i32,
+        );
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let (node, content) = widget_nodes[index];
             let layout = *lay(tree.layout(node))?;
@@ -518,28 +750,58 @@ impl Bar {
                 layout.size.width.round() as i32,
                 layout.size.height.round() as i32,
             );
-            slot.rect = RECT {
-                left,
-                top,
-                right: left + w,
-                bottom: top + h,
-            };
             slot.canvas.visual.SetOffset(Vector3 {
                 X: left as f32,
                 Y: top as f32,
                 Z: 0.0,
             })?;
 
+            let Some(prepared) = &slot.prepared else {
+                continue;
+            };
+            let (mut leaves, mut buttons) = (Vec::new(), Vec::new());
+            place(
+                &tree,
+                content,
+                prepared,
+                (0.0, 0.0),
+                &mut leaves,
+                &mut buttons,
+            )?;
+
+            // A widget without buttons of its own is one big button.
+            slot.regions = if buttons.is_empty() {
+                vec![Region {
+                    id: 0,
+                    rect: RECT {
+                        left: left - outset,
+                        top: top + inset,
+                        right: left + w + outset,
+                        bottom: top + h - inset,
+                    },
+                }]
+            } else {
+                buttons
+                    .iter()
+                    .map(|(id, [x, y, bw, bh])| Region {
+                        id: *id,
+                        rect: RECT {
+                            left: left + *x as i32,
+                            top: top + *y as i32,
+                            right: left + (*x + *bw) as i32,
+                            bottom: top + (*y + *bh) as i32,
+                        },
+                    })
+                    .collect()
+            };
+
             if changed[index] || (w.max(1), h.max(1)) != slot.canvas.size {
-                let Some(prepared) = &slot.prepared else {
-                    continue;
-                };
-                let mut placed = Vec::new();
-                place(&tree, content, prepared, (0.0, 0.0), &mut placed)?;
                 slot.canvas
-                    .draw(w, h, |dc| unsafe { paint(dc, &placed, scale) })?;
+                    .draw(w, h, |dc| unsafe { paint(dc, &leaves, scale) })?;
             }
         }
+        // Whatever icons this pass found missing are fetched in one batch.
+        self.icons.flush();
         Ok(())
     }
 }

@@ -81,7 +81,7 @@ impl Widget for Clock {
         Some(Wake::exactly_in(Duration::from_millis(remaining + 20)))
     }
 
-    fn on_click(&mut self) {
+    fn on_click(&mut self, _target: u32) {
         self.seconds = !self.seconds;
         self.update();
     }

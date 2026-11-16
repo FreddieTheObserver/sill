@@ -4,6 +4,7 @@ mod appbar;
 mod bar;
 mod gfx;
 mod glass;
+mod icon_helper;
 mod scene;
 mod taskbar;
 mod wallpaper;
@@ -23,6 +24,7 @@ use windows::{
 };
 
 use appbar::{AppBar, Edge};
+use widgets::Signal;
 
 // eprintln! panics when stderr is a pipe that has closed, which would take the
 // whole dock down over a log line.
@@ -35,11 +37,16 @@ macro_rules! log {
 pub(crate) use log;
 
 const USAGE: &str = "usage: dock-spike [--edge top|bottom] [--taskbar hide|autohide|keep] \
-[--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear]
+[--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear] [--headless]
        dock-spike --restore-taskbar";
 
 const WM_APPBAR: u32 = WM_APP + 1;
+// Posted by worker threads when results are ready to be picked up.
+const WM_ICONS: u32 = WM_APP + 2;
 const TIMER_QUIT: usize = 1;
+const TIMER_WINDOWS: usize = 2;
+// Opening an app fires a burst of window events; wait for it to settle.
+const WINDOWS_SETTLE_MS: u32 = 40;
 // Widget N owns timer TIMER_WIDGET_BASE + N.
 const TIMER_WIDGET_BASE: usize = 100;
 // From winuser.h: the system has woken from sleep.
@@ -70,12 +77,16 @@ struct Options {
     renderer: Renderer,
     run_for: Option<u32>,
     debug: DebugView,
+    // Runs everything but never shows the window or touches the taskbar.
+    // For measuring and testing without disturbing the desktop.
+    headless: bool,
 }
 
 enum Command {
     Run(Options),
     Watchdog(u32),
     RestoreTaskbar,
+    IconHelper(std::path::PathBuf),
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> std::result::Result<Command, String> {
@@ -85,11 +96,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> std::result::Result<Com
         renderer: Renderer::Software,
         run_for: None,
         debug: DebugView::None,
+        headless: false,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--restore-taskbar" => return Ok(Command::RestoreTaskbar),
+            "--icon-helper" => return Ok(Command::IconHelper(value()?.into())),
+            "--headless" => opts.headless = true,
             "--watchdog" => {
                 return value()?
                     .parse()
@@ -145,6 +159,9 @@ struct App {
     taskbar: Option<taskbar::Guard>,
     scene: scene::Scene,
     taskbar_created: u32,
+    // The message Windows uses to tell us about window changes, or 0 when no
+    // widget asked for them.
+    shell_hook: u32,
     window_rect: RECT,
     tracking_mouse: bool,
     stopped: bool,
@@ -168,8 +185,18 @@ impl App {
             opts,
             appbar: AppBar::new(hwnd, opts.edge),
             taskbar: None,
-            scene: scene::Scene::new(hwnd, opts.renderer, opts.debug, widgets::default_set())?,
+            scene: scene::Scene::new(
+                hwnd,
+                opts.renderer,
+                opts.debug,
+                widgets::default_set(),
+                bar::Notifier {
+                    hwnd: hwnd.0 as isize,
+                    message: WM_ICONS,
+                },
+            )?,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+            shell_hook: 0,
             window_rect: RECT::default(),
             tracking_mouse: false,
             stopped: false,
@@ -177,14 +204,25 @@ impl App {
     }
 
     fn start(&mut self) -> Result<()> {
-        self.taskbar = taskbar::apply(self.opts.taskbar);
-        self.appbar.register(WM_APPBAR);
+        if !self.opts.headless {
+            self.taskbar = taskbar::apply(self.opts.taskbar);
+            self.appbar.register(WM_APPBAR);
+        }
         self.reposition(true)?;
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        if !self.opts.headless {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
         }
         self.scene.play_intro()?;
         self.arm_all();
+        if self.scene.listens(Signal::Windows) {
+            unsafe {
+                if RegisterShellHookWindow(self.hwnd).as_bool() {
+                    self.shell_hook = RegisterWindowMessageW(w!("SHELLHOOK"));
+                }
+            }
+        }
         if let Some(seconds) = self.opts.run_for {
             unsafe { SetTimer(Some(self.hwnd), TIMER_QUIT, seconds * 1000, None) };
         }
@@ -292,6 +330,11 @@ impl App {
             return;
         }
         self.stopped = true;
+        if self.shell_hook != 0 {
+            unsafe {
+                let _ = DeregisterShellHookWindow(self.hwnd);
+            }
+        }
         self.appbar.remove();
         if let Some(guard) = self.taskbar.take() {
             guard.restore();
@@ -311,6 +354,14 @@ impl App {
                 TIMER_QUIT => unsafe {
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 },
+                TIMER_WINDOWS => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_WINDOWS);
+                    }
+                    self.scene
+                        .signal(Signal::Windows)
+                        .unwrap_or_else(|e| log!("window update failed: {e}"));
+                }
                 id if id >= TIMER_WIDGET_BASE => {
                     let index = id - TIMER_WIDGET_BASE;
                     self.scene
@@ -368,9 +419,29 @@ impl App {
                 self.stop();
                 unsafe { PostQuitMessage(0) };
             }
+            WM_ICONS => self
+                .scene
+                .icons_ready()
+                .unwrap_or_else(|e| log!("icon update failed: {e}")),
+            m if m == self.shell_hook && m != 0 => {
+                // Created, destroyed, activated or replaced. The high bit only
+                // marks a fullscreen activation. Title changes are ignored on
+                // purpose: some apps retitle every second.
+                if matches!(
+                    wparam.0 as u32 & 0x7FFF,
+                    HSHELL_WINDOWCREATED
+                        | HSHELL_WINDOWDESTROYED
+                        | HSHELL_WINDOWACTIVATED
+                        | HSHELL_WINDOWREPLACED
+                ) {
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_WINDOWS, WINDOWS_SETTLE_MS, None) };
+                }
+            }
             m if m == self.taskbar_created => {
                 self.appbar.mark_unregistered();
-                self.appbar.register(WM_APPBAR);
+                if !self.opts.headless {
+                    self.appbar.register(WM_APPBAR);
+                }
                 if let Some(guard) = &mut self.taskbar {
                     guard.engage();
                 }
@@ -448,11 +519,19 @@ fn run(opts: Options) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        let _instance_lock = CreateMutexW(None, true, w!("Local\\dock-spike-single-instance"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            log!("already running");
-            return Ok(());
-        }
+        // A headless run touches nothing on the desktop, so it may run next
+        // to a real dock. It must also leave that dock's saved taskbar state
+        // alone, which is why every taskbar call below is skipped for it.
+        let _instance_lock = if opts.headless {
+            None
+        } else {
+            let lock = CreateMutexW(None, true, w!("Local\\dock-spike-single-instance"))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                log!("already running");
+                return Ok(());
+            }
+            Some(lock)
+        };
 
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _dispatcher = CreateDispatcherQueueController(DispatcherQueueOptions {
@@ -462,7 +541,7 @@ fn run(opts: Options) -> Result<()> {
         })?;
 
         // Left behind only if an earlier run and its watchdog both died.
-        if taskbar::restore_from_state_file() {
+        if !opts.headless && taskbar::restore_from_state_file() {
             log!("restored the taskbar after an unclean exit");
         }
 
@@ -512,6 +591,7 @@ fn main() {
     });
     match command {
         Command::Watchdog(pid) => taskbar::run_watchdog(pid),
+        Command::IconHelper(cache) => icon_helper::run(&cache),
         Command::RestoreTaskbar => {
             let found = taskbar::restore_from_state_file();
             let _ = writeln!(
@@ -527,7 +607,9 @@ fn main() {
         Command::Run(opts) => {
             if let Err(e) = run(opts) {
                 log!("fatal: {e}");
-                taskbar::restore_from_state_file();
+                if !opts.headless {
+                    taskbar::restore_from_state_file();
+                }
                 std::process::exit(1);
             }
         }
