@@ -118,7 +118,7 @@ impl Panel {
     pub fn new(dev: Rc<Devices>, owner: HWND, tray: Tray, changed: Notifier) -> Result<Rc<Panel>> {
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-            let class = w!("DockSpikePanel");
+            let class = w!("SillPanel");
             RegisterClassW(&WNDCLASSW {
                 style: CS_DBLCLKS,
                 lpfnWndProc: Some(wndproc),
@@ -130,7 +130,7 @@ impl Panel {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 class,
-                w!("dock-spike tray"),
+                w!("Sill tray"),
                 WS_POPUP,
                 0,
                 0,

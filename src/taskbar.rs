@@ -41,7 +41,7 @@ fn state_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("dock-spike").join("taskbar.state")
+    base.join("sill").join("taskbar.state")
 }
 
 // Every window of this class that is not ours. The dock's tray host has the

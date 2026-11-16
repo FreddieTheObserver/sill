@@ -33,14 +33,14 @@ use widgets::{MenuItem, Signal};
 macro_rules! log {
     ($($arg:tt)*) => {{
         use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "[dock] {}", format_args!($($arg)*));
+        let _ = writeln!(std::io::stderr(), "[sill] {}", format_args!($($arg)*));
     }};
 }
 pub(crate) use log;
 
-const USAGE: &str = "usage: dock-spike [--edge top|bottom] [--taskbar hide|autohide|keep] \
+const USAGE: &str = "usage: sill [--edge top|bottom] [--taskbar hide|autohide|keep] \
 [--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear] [--headless] [--log-views] [--no-tray]
-       dock-spike --restore-taskbar";
+       sill --restore-taskbar";
 
 const WM_APPBAR: u32 = WM_APP + 1;
 // Posted by worker threads when results are ready to be picked up.
@@ -719,7 +719,7 @@ fn show_menu(hwnd: HWND, items: &[MenuItem]) -> Option<u32> {
             };
         }
         if items.is_empty() {
-            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit dock-spike"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Sill"));
         }
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
@@ -824,7 +824,7 @@ fn run(opts: Options) -> Result<()> {
         let _instance_lock = if opts.headless {
             None
         } else {
-            let lock = CreateMutexW(None, true, w!("Local\\dock-spike-single-instance"))?;
+            let lock = CreateMutexW(None, true, w!("Local\\sill-single-instance"))?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 log!("already running");
                 return Ok(());
@@ -845,7 +845,7 @@ fn run(opts: Options) -> Result<()> {
         }
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("DockSpikeWindow");
+        let class = w!("SillWindow");
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
@@ -856,7 +856,7 @@ fn run(opts: Options) -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             class,
-            w!("dock-spike"),
+            w!("Sill"),
             WS_POPUP,
             0,
             0,

@@ -187,7 +187,7 @@ pub(super) fn broadcast_taskbar_created() {
 fn run(tray: Tray, ready: mpsc::Sender<Option<isize>>) {
     unsafe {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        SYNC.store(RegisterWindowMessageW(w!("DockSpikeTraySync")), Ordering::Relaxed);
+        SYNC.store(RegisterWindowMessageW(w!("SillTraySync")), Ordering::Relaxed);
         let Some((me, explorer)) = create() else {
             let _ = ready.send(None);
             return;

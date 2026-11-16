@@ -1,8 +1,8 @@
 param(
-    [string]$Exe = "$PSScriptRoot\..\target\release\dock-spike.exe",
+    [string]$Exe = "$PSScriptRoot\..\target\release\sill.exe",
     [string]$DockArgs = "",
     [int]$Seconds = 14,
-    [string]$Shot = "$env:TEMP\dock-spike-shot.png",
+    [string]$Shot = "$env:TEMP\sill-shot.png",
     [int]$StripHeight = 75,
     [string]$Edge = "bottom",
     [int]$IdleMs = 6000,
@@ -24,7 +24,7 @@ public static class Native {
         var h = IntPtr.Zero;
         while ((h = FindWindowEx(IntPtr.Zero, h, "Shell_TrayWnd", null)) != IntPtr.Zero) {
             uint pid; GetWindowThreadProcessId(h, out pid);
-            try { if (System.Diagnostics.Process.GetProcessById((int)pid).ProcessName != "dock-spike") return h; }
+            try { if (System.Diagnostics.Process.GetProcessById((int)pid).ProcessName != "sill") return h; }
             catch (ArgumentException) { }
         }
         return IntPtr.Zero;
@@ -59,7 +59,7 @@ function Capture([string]$path) {
 }
 
 "before : $([Native]::Desktop())"
-$log = "$env:TEMP\dock-spike.log"
+$log = "$env:TEMP\sill.log"
 $argList = "--run-for $Seconds $DockArgs".Trim()
 $p = Start-Process -FilePath $Exe -ArgumentList $argList -RedirectStandardError $log -PassThru -WindowStyle Hidden
 try {
@@ -76,7 +76,7 @@ try {
         $pct = 100 * ($cpu1 - $cpu0).TotalMilliseconds / ($t1 - $t0).TotalMilliseconds / [Environment]::ProcessorCount
         "memory : workingset={0:N1} MB private={1:N1} MB" -f ($p.WorkingSet64 / 1MB), ($p.PrivateMemorySize64 / 1MB)
         "cpu    : {0:N4}% of all cores, {1:N0} ms of cpu time used in {2:N0} s idle ({3:N0} ms since start)" -f $pct, ($cpu1 - $cpu0).TotalMilliseconds, ($IdleMs / 1000), $cpu1.TotalMilliseconds
-        Get-Process dock-spike -ErrorAction SilentlyContinue | Where-Object Id -ne $p.Id | ForEach-Object { "watchdog: workingset={0:N1} MB private={1:N1} MB" -f ($_.WorkingSet64 / 1MB), ($_.PrivateMemorySize64 / 1MB) }
+        Get-Process sill -ErrorAction SilentlyContinue | Where-Object Id -ne $p.Id | ForEach-Object { "watchdog: workingset={0:N1} MB private={1:N1} MB" -f ($_.WorkingSet64 / 1MB), ($_.PrivateMemorySize64 / 1MB) }
         $gpu = (Get-Counter "\GPU Engine(pid_$($p.Id)_*)\Utilization Percentage" -ErrorAction SilentlyContinue).CounterSamples | Measure-Object CookedValue -Sum
         "gpu    : {0:N2}% utilisation across all engines ({1} engines seen)" -f $gpu.Sum, $gpu.Count
         if ($Kill) { Stop-Process -Id $p.Id -Force; "killed the dock on purpose"; Start-Sleep -Milliseconds 1500 }

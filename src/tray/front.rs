@@ -119,7 +119,7 @@ fn run(host: isize, tray: Tray, ready: mpsc::Sender<Option<isize>>) {
             let _ = ready.send(None);
             return;
         };
-        let class = w!("DockSpikeTrayKeeper");
+        let class = w!("SillTrayKeeper");
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),

@@ -49,7 +49,7 @@ fn cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("dock-spike").join("icons")
+    base.join("sill").join("icons")
 }
 
 // The executable's modification time is part of the name, so an app update
