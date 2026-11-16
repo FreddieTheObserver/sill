@@ -1,4 +1,4 @@
-mod canvas;
+pub mod canvas;
 pub mod element;
 mod icons;
 
@@ -673,9 +673,16 @@ impl Bar {
         self.resync(index)
     }
 
-    // `front` is the window that was in front when the button went down.
-    pub fn click(&mut self, target: Target, front: isize) -> Result<bool> {
-        self.act(target, |widget, id| widget.on_click(Click { target: id, front }))
+    // `front` is the window that was in front when the button went down;
+    // `anchor` is the clicked region in screen pixels.
+    pub fn click(&mut self, target: Target, front: isize, anchor: RECT) -> Result<bool> {
+        self.act(target, |widget, id| {
+            widget.on_click(Click {
+                target: id,
+                front,
+                anchor,
+            })
+        })
     }
 
     pub fn menu(&self, target: Target) -> Vec<MenuItem> {

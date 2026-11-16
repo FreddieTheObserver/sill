@@ -8,10 +8,11 @@ mod icon_helper;
 mod regwatch;
 mod scene;
 mod taskbar;
+mod tray;
 mod wallpaper;
 mod widgets;
 
-use std::{cell::RefCell, io::Write, mem::size_of};
+use std::{cell::RefCell, io::Write, mem::size_of, rc::Rc};
 use windows::{
     Win32::{
         Foundation::*,
@@ -38,7 +39,7 @@ macro_rules! log {
 pub(crate) use log;
 
 const USAGE: &str = "usage: dock-spike [--edge top|bottom] [--taskbar hide|autohide|keep] \
-[--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear] [--headless] [--log-views]
+[--renderer software|gpu] [--run-for SECONDS] [--debug passthrough|clear] [--headless] [--log-views] [--no-tray]
        dock-spike --restore-taskbar";
 
 const WM_APPBAR: u32 = WM_APP + 1;
@@ -97,6 +98,9 @@ struct Options {
     headless: bool,
     // Logs every widget's view when it changes, to check widgets headless.
     log_views: bool,
+    // Leaves the tray icons to Explorer. Always so when headless, since the
+    // tray can only have one host.
+    tray: bool,
 }
 
 enum Command {
@@ -115,6 +119,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> std::result::Result<Com
         debug: DebugView::None,
         headless: false,
         log_views: false,
+        tray: true,
     };
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
@@ -123,6 +128,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> std::result::Result<Com
             "--icon-helper" => return Ok(Command::IconHelper(value()?.into())),
             "--headless" => opts.headless = true,
             "--log-views" => opts.log_views = true,
+            "--no-tray" => opts.tray = false,
             "--watchdog" => {
                 return value()?
                     .parse()
@@ -177,6 +183,8 @@ struct App {
     appbar: AppBar,
     taskbar: Option<taskbar::Guard>,
     scene: scene::Scene,
+    tray: Option<tray::Tray>,
+    tray_host: Option<tray::Host>,
     taskbar_created: u32,
     // Explorer's taskbar window when we registered. Any program may announce
     // "TaskbarCreated"; only a new window here means Explorer restarted.
@@ -224,6 +232,24 @@ fn monitor_rect(hwnd: HWND) -> RECT {
 
 impl App {
     fn new(hwnd: HWND, opts: Options) -> Result<Self> {
+        let dev = Rc::new(gfx::Devices::new(opts.renderer)?);
+        let signals = bar::Notifier {
+            hwnd: hwnd.0 as isize,
+            message: WM_SIGNAL,
+            param: 0,
+        };
+        let tray_changed = bar::Notifier {
+            param: Signal::Tray as usize,
+            ..signals
+        };
+        let tray = (opts.tray && !opts.headless).then(|| tray::Tray::new(tray_changed));
+        let panel = tray.as_ref().and_then(|tray| {
+            tray::panel::Panel::new(dev.clone(), hwnd, tray.clone(), tray_changed)
+                .inspect_err(|e| log!("no tray panel: {e}"))
+                .ok()
+        });
+        // Without a panel to show them, the icons stay with Explorer.
+        let tray = tray.filter(|_| panel.is_some());
         Ok(Self {
             hwnd,
             opts,
@@ -231,20 +257,18 @@ impl App {
             taskbar: None,
             scene: scene::Scene::new(
                 hwnd,
-                opts.renderer,
+                dev,
                 opts.debug,
                 opts.log_views,
-                widgets::default_set(bar::Notifier {
-                    hwnd: hwnd.0 as isize,
-                    message: WM_SIGNAL,
-                    param: 0,
-                }),
+                widgets::default_set(signals, panel),
                 bar::Notifier {
                     hwnd: hwnd.0 as isize,
                     message: WM_ICONS,
                     param: 0,
                 },
             )?,
+            tray,
+            tray_host: None,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             explorer_tray: 0,
             shell_hook: 0,
@@ -263,6 +287,10 @@ impl App {
             self.explorer_tray = explorer_tray();
             self.taskbar = taskbar::apply(self.opts.taskbar);
             self.appbar.register(WM_APPBAR);
+        }
+        // Started once the window can hear about the icons.
+        if let Some(tray) = &self.tray {
+            self.tray_host = tray::Host::start(tray);
         }
         self.reposition(true)?;
         if !self.opts.headless {
@@ -380,6 +408,12 @@ impl App {
         }
         self.window_rect = rect;
         log!("window {rect:?} on monitor {monitor:?}, scale {scale}");
+        if let Some(tray) = &self.tray {
+            tray.set_dock(rect);
+        }
+        if let Some(host) = &self.tray_host {
+            host.follow(rect);
+        }
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -461,6 +495,10 @@ impl App {
             return;
         }
         self.stopped = true;
+        // First, so the calls below go straight to Explorer.
+        if let Some(mut host) = self.tray_host.take() {
+            host.stop();
+        }
         if self.shell_hook != 0 {
             unsafe {
                 let _ = DeregisterShellHookWindow(self.hwnd);
@@ -725,10 +763,9 @@ unsafe fn right_click(hwnd: HWND, lparam: LPARAM) {
         };
         let picked = show_menu(hwnd, &items);
         if let (Some(item), Some(cell)) = (picked, app)
-            && let Ok(mut app) = cell.try_borrow_mut()
-        {
-            app.pick(target, item);
-        }
+            && let Ok(mut app) = cell.try_borrow_mut() {
+                app.pick(target, item);
+            }
     }
 }
 

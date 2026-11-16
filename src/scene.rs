@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 use windows::{
     UI::{
         Color,
@@ -14,7 +14,7 @@ use windows::{
 use windows_numerics::{Vector2, Vector3};
 
 use crate::{
-    DebugView, Renderer,
+    DebugView,
     bar::{Bar, Notifier, Target},
     gfx::Devices,
     glass::{Glass, Params},
@@ -52,7 +52,7 @@ impl Geometry {
 // Everything on screen: the glass, the hover highlight and the widget bar.
 pub struct Scene {
     hwnd: HWND,
-    dev: Devices,
+    dev: Rc<Devices>,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
     content: ContainerVisual,
@@ -78,13 +78,12 @@ fn ms(value: u64) -> windows::Foundation::TimeSpan {
 impl Scene {
     pub fn new(
         hwnd: HWND,
-        renderer: Renderer,
+        dev: Rc<Devices>,
         debug: DebugView,
         log_views: bool,
         widgets: Vec<(Section, Box<dyn Widget>)>,
         notifier: Notifier,
     ) -> Result<Self> {
-        let dev = Devices::new(renderer)?;
         let c = &dev.compositor;
         let target = unsafe {
             c.cast::<ICompositorDesktopInterop>()?
@@ -301,7 +300,14 @@ impl Scene {
         let Some(target) = self.bar.region_at(x, y) else {
             return Ok(None);
         };
-        if self.bar.click(target, front)? {
+        let w = self.geo.window;
+        let anchor = self.bar.region_rect(target).map_or(w, |r| RECT {
+            left: w.left + r.left,
+            top: w.top + r.top,
+            right: w.left + r.right,
+            bottom: w.top + r.bottom,
+        });
+        if self.bar.click(target, front, anchor)? {
             self.follow_bar()?;
         }
         Ok(Some(target.0))

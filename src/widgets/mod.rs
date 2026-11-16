@@ -7,15 +7,22 @@ mod language;
 mod media;
 mod mic;
 mod network;
+mod overflow;
 mod volume;
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 use windows::{
-    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    Win32::{
+        Foundation::RECT,
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
     core::{PCWSTR, Param, w},
 };
 
-use crate::bar::{Notifier, element::Element};
+use crate::{
+    bar::{Notifier, element::Element},
+    tray::panel::Panel,
+};
 
 // A widget owns its data and says what to show. It never draws and never sets
 // a timer: the bar calls `update` when `next_wake` says so, then compares
@@ -58,6 +65,8 @@ pub struct Click {
     // The window that was in front when the mouse button went down. The dock
     // never takes the focus, so this is the app or panel the user had open.
     pub front: isize,
+    // The button's rect in screen pixels, for anything that opens beside it.
+    pub anchor: RECT,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -78,10 +87,13 @@ pub enum Signal {
     Media,
     // An app started or stopped recording from a microphone.
     Mic,
+    // A tray icon was added, changed or removed, or the tray panel opened
+    // or closed.
+    Tray,
 }
 
 impl Signal {
-    pub const ALL: [Signal; 7] = [
+    pub const ALL: [Signal; 8] = [
         Signal::Windows,
         Signal::Language,
         Signal::Power,
@@ -89,6 +101,7 @@ impl Signal {
         Signal::Audio,
         Signal::Media,
         Signal::Mic,
+        Signal::Tray,
     ];
 
     // How a widget's own callbacks, running on other threads, raise this
@@ -138,14 +151,20 @@ fn launch(target: impl Param<PCWSTR>) {
     }
 }
 
-pub fn default_set(signals: Notifier) -> Vec<(Section, Box<dyn Widget>)> {
-    vec![
+// `tray` is the tray panel, or None when the dock does not host the tray.
+pub fn default_set(signals: Notifier, tray: Option<Rc<Panel>>) -> Vec<(Section, Box<dyn Widget>)> {
+    let mut set: Vec<(Section, Box<dyn Widget>)> = vec![
         (Section::Start, Box::new(cpu::Cpu::new())),
         (
             Section::Start,
             Box::new(media::Media::new(Signal::Media.notifier(signals))),
         ),
         (Section::Center, Box::new(apps::Apps::new())),
+    ];
+    if let Some(panel) = tray {
+        set.push((Section::End, Box::new(overflow::Overflow::new(panel))));
+    }
+    set.extend::<[(Section, Box<dyn Widget>); 6]>([
         (
             Section::End,
             Box::new(mic::Mic::new(Signal::Mic.notifier(signals))),
@@ -164,5 +183,6 @@ pub fn default_set(signals: Notifier) -> Vec<(Section, Box<dyn Widget>)> {
             Box::new(battery::Battery::new(Signal::Power.notifier(signals))),
         ),
         (Section::End, Box::new(clock::Clock::new())),
-    ]
+    ]);
+    set
 }
