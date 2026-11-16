@@ -33,7 +33,7 @@ pub trait Widget {
 
     fn on_click(&mut self, _click: Click) {}
 
-    // Positive `notches` is away from the user. Touchpads send fractions.
+    // Positive `notches` is up or to the right. Touchpads send fractions.
     fn on_scroll(&mut self, _target: u32, _notches: f32) {}
 
     // Whether `update` should also run when this happens in the system.

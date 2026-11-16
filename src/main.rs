@@ -564,7 +564,8 @@ impl App {
                 self.tracking_mouse = false;
                 let _ = self.scene.hover(None);
             }
-            WM_MOUSEWHEEL => {
+            // Both wheels report up and right as positive.
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 // Unlike clicks, the wheel reports screen coordinates.
                 let mut point = POINT {
