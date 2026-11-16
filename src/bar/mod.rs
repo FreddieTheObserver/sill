@@ -22,7 +22,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::{
     gfx::Devices,
-    widgets::{Click, Section, Signal, Wake, Widget},
+    widgets::{Click, MenuItem, Section, Signal, Wake, Widget},
 };
 use canvas::Canvas;
 use element::{Element, Role, Span, Tone};
@@ -676,6 +676,20 @@ impl Bar {
     // `front` is the window that was in front when the button went down.
     pub fn click(&mut self, target: Target, front: isize) -> Result<bool> {
         self.act(target, |widget, id| widget.on_click(Click { target: id, front }))
+    }
+
+    pub fn menu(&self, target: Target) -> Vec<MenuItem> {
+        let Some(slot) = self.slots.get(target.0) else {
+            return Vec::new();
+        };
+        let Some(region) = slot.regions.get(target.1) else {
+            return Vec::new();
+        };
+        slot.widget.menu(region.id)
+    }
+
+    pub fn menu_pick(&mut self, target: Target, item: u32) -> Result<bool> {
+        self.act(target, |widget, id| widget.on_menu(id, item))
     }
 
     pub fn scroll(&mut self, target: Target, notches: f32) -> Result<bool> {

@@ -4,13 +4,18 @@ mod pinned;
 use std::collections::HashMap;
 use windows::core::HSTRING;
 
-use super::{Click, Signal, Wake, Widget, launch};
+use super::{Click, MenuItem, Signal, Wake, Widget, launch};
 use crate::bar::element::{Element, Tone, button, column, icon, pill, row};
 use open_windows::Identity;
 use pinned::Pinned;
 
 const ICON: f32 = 24.0;
 const CELL: (f32, f32) = (40.0, 36.0);
+// Right-click menu items. Window N of the app is WINDOW_ITEMS + N.
+const OPEN_ITEM: u32 = 1;
+const CLOSE_ITEM: u32 = 2;
+const WINDOW_ITEMS: u32 = 100;
+const TITLE_LIMIT: usize = 60;
 
 // One icon on the bar: an app, with every window it has open.
 struct Group {
@@ -30,6 +35,35 @@ pub struct Apps {
     // icons do not reshuffle every time the window order changes.
     arrivals: Vec<Identity>,
     known: HashMap<isize, (u32, Identity)>,
+}
+
+// Starts the app again, which opens a new window for most apps.
+fn open_new(group: &Group) {
+    if let Some(shortcut) = &group.shortcut {
+        launch(&HSTRING::from(shortcut));
+        return;
+    }
+    let identity = &group.identity;
+    // Store apps cannot be started from their executable.
+    let packaged = identity
+        .path
+        .as_deref()
+        .is_some_and(|p| p.to_lowercase().contains(r"\windowsapps\"));
+    let store_app = |app_id: &str| HSTRING::from(format!(r"shell:AppsFolder\{app_id}"));
+    match (&identity.app_id, &identity.path) {
+        (Some(app_id), _) if packaged => launch(&store_app(app_id)),
+        (_, Some(path)) => launch(&HSTRING::from(path)),
+        (Some(app_id), None) => launch(&store_app(app_id)),
+        (None, None) => {}
+    }
+}
+
+fn shorten(title: String) -> String {
+    if title.chars().count() <= TITLE_LIMIT {
+        return title;
+    }
+    let cut: String = title.chars().take(TITLE_LIMIT - 1).collect();
+    format!("{}…", cut.trim_end())
 }
 
 impl Apps {
@@ -104,6 +138,68 @@ impl Widget for Apps {
 
     fn listens(&self, signal: Signal) -> bool {
         signal == Signal::Windows
+    }
+
+    fn menu(&self, target: u32) -> Vec<MenuItem> {
+        let Some(group) = self.groups.get(target as usize) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        if group.windows.len() > 1 {
+            let foreground = open_windows::foreground();
+            for (index, &window) in group.windows.iter().enumerate() {
+                items.push(MenuItem::Action {
+                    id: WINDOW_ITEMS + index as u32,
+                    text: shorten(open_windows::title(window)),
+                    checked: window == foreground,
+                });
+            }
+            items.push(MenuItem::Separator);
+        }
+        let can_open = group.shortcut.is_some()
+            || group.identity.path.is_some()
+            || group.identity.app_id.is_some();
+        if can_open {
+            items.push(MenuItem::Action {
+                id: OPEN_ITEM,
+                text: if group.windows.is_empty() {
+                    "Open".into()
+                } else {
+                    "Open new window".into()
+                },
+                checked: false,
+            });
+        }
+        match group.windows.len() {
+            0 => {}
+            1 => items.push(MenuItem::Action {
+                id: CLOSE_ITEM,
+                text: "Close window".into(),
+                checked: false,
+            }),
+            _ => items.push(MenuItem::Action {
+                id: CLOSE_ITEM,
+                text: "Close all windows".into(),
+                checked: false,
+            }),
+        }
+        items
+    }
+
+    fn on_menu(&mut self, target: u32, item: u32) {
+        let Some(group) = self.groups.get(target as usize) else {
+            return;
+        };
+        match item {
+            OPEN_ITEM => open_new(group),
+            CLOSE_ITEM => group.windows.iter().for_each(|&w| open_windows::close(w)),
+            n if n >= WINDOW_ITEMS => {
+                if let Some(&window) = group.windows.get((n - WINDOW_ITEMS) as usize) {
+                    open_windows::activate(window);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn on_click(&mut self, click: Click) {

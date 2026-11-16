@@ -33,6 +33,14 @@ pub trait Widget {
 
     fn on_click(&mut self, _click: Click) {}
 
+    // What a right-click on `target` offers. Nothing leaves the click to the
+    // dock's own menu.
+    fn menu(&self, _target: u32) -> Vec<MenuItem> {
+        Vec::new()
+    }
+
+    fn on_menu(&mut self, _target: u32, _item: u32) {}
+
     // Positive `notches` is up or to the right. Touchpads send fractions.
     fn on_scroll(&mut self, _target: u32, _notches: f32) {}
 
@@ -50,6 +58,12 @@ pub struct Click {
     // The window that was in front when the mouse button went down. The dock
     // never takes the focus, so this is the app or panel the user had open.
     pub front: isize,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum MenuItem {
+    Action { id: u32, text: String, checked: bool },
+    Separator,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

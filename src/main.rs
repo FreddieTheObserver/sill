@@ -25,7 +25,7 @@ use windows::{
 };
 
 use appbar::{AppBar, Edge};
-use widgets::Signal;
+use widgets::{MenuItem, Signal};
 
 // eprintln! panics when stderr is a pipe that has closed, which would take the
 // whole dock down over a log line.
@@ -65,6 +65,8 @@ const TIMER_WIDGET_BASE: usize = 100;
 // From winuser.h: the system has woken from sleep.
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 const MENU_QUIT: usize = 1;
+// A widget's menu item N comes back from the menu as MENU_WIDGET_BASE + N.
+const MENU_WIDGET_BASE: usize = 1000;
 
 // From shellapi.h; these notification codes arrive in wParam of WM_APPBAR.
 const ABN_POSCHANGED: usize = 1;
@@ -470,6 +472,13 @@ impl App {
         }
     }
 
+    fn pick(&mut self, target: bar::Target, item: u32) {
+        match self.scene.menu_pick(target, item) {
+            Ok(index) => self.arm_widget(index),
+            Err(e) => log!("menu pick failed: {e}"),
+        }
+    }
+
     fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_APPBAR => match wparam.0 {
@@ -654,10 +663,26 @@ impl App {
     }
 }
 
-fn show_menu(hwnd: HWND) {
+// Shows a widget's right-click menu, or the dock's own when `items` is
+// empty, and returns the widget's item that was picked.
+fn show_menu(hwnd: HWND, items: &[MenuItem]) -> Option<u32> {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit dock-spike"));
+        let menu = CreatePopupMenu().ok()?;
+        for item in items {
+            let _ = match item {
+                MenuItem::Action { id, text, checked } => AppendMenuW(
+                    menu,
+                    if *checked { MF_STRING | MF_CHECKED } else { MF_STRING },
+                    MENU_WIDGET_BASE + *id as usize,
+                    // A lone & would underline the next letter.
+                    &HSTRING::from(text.replace('&', "&&")),
+                ),
+                MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, None),
+            };
+        }
+        if items.is_empty() {
+            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit dock-spike"));
+        }
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         // Without this the menu does not close when you click elsewhere.
@@ -672,8 +697,37 @@ fn show_menu(hwnd: HWND) {
             None,
         );
         let _ = DestroyMenu(menu);
-        if picked.0 as usize == MENU_QUIT {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        match picked.0 as usize {
+            0 => None,
+            MENU_QUIT => {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                None
+            }
+            n => n.checked_sub(MENU_WIDGET_BASE).map(|item| item as u32),
+        }
+    }
+}
+
+// Right-click: the menu of whatever is under the pointer. The app is not
+// borrowed while the menu is up, since the menu runs its own message loop
+// and everything that arrives meanwhile must still reach the app.
+unsafe fn right_click(hwnd: HWND, lparam: LPARAM) {
+    unsafe {
+        let (x, y) = (
+            (lparam.0 & 0xFFFF) as i16 as i32,
+            ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+        );
+        let app = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>).as_ref();
+        let request = app.and_then(|cell| cell.try_borrow().ok()?.scene.menu_at(x, y));
+        let Some((target, items)) = request else {
+            show_menu(hwnd, &[]);
+            return;
+        };
+        let picked = show_menu(hwnd, &items);
+        if let (Some(item), Some(cell)) = (picked, app)
+            && let Ok(mut app) = cell.try_borrow_mut()
+        {
+            app.pick(target, item);
         }
     }
 }
@@ -694,7 +748,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_ACTIVATE => appbar::notify_activate(hwnd),
             WM_RBUTTONUP => {
-                show_menu(hwnd);
+                right_click(hwnd, lparam);
                 return LRESULT(0);
             }
             _ => {}

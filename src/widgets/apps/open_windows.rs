@@ -215,3 +215,22 @@ pub fn minimize(window: isize) {
         );
     }
 }
+
+pub fn title(window: isize) -> String {
+    let mut buffer = [0u16; 256];
+    let length = unsafe { GetWindowTextW(HWND(window as _), &mut buffer) }.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..length])
+}
+
+// The same request as the taskbar's "Close window": the app may still ask
+// to save first.
+pub fn close(window: isize) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(window as _)),
+            WM_SYSCOMMAND,
+            WPARAM(SC_CLOSE as usize),
+            LPARAM(0),
+        );
+    }
+}

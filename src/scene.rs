@@ -19,7 +19,7 @@ use crate::{
     gfx::Devices,
     glass::{Glass, Params},
     wallpaper,
-    widgets::{Section, Signal, Wake, Widget},
+    widgets::{MenuItem, Section, Signal, Wake, Widget},
 };
 
 // Layout, in device-independent pixels.
@@ -305,6 +305,22 @@ impl Scene {
             self.follow_bar()?;
         }
         Ok(Some(target.0))
+    }
+
+    // What a right-click at `x`, `y` (window pixels) offers, if the widget
+    // there has a menu of its own.
+    pub fn menu_at(&self, x: i32, y: i32) -> Option<(Target, Vec<MenuItem>)> {
+        let target = self.bar.region_at(x, y)?;
+        let items = self.bar.menu(target);
+        (!items.is_empty()).then_some((target, items))
+    }
+
+    // Returns the widget that took the pick.
+    pub fn menu_pick(&mut self, target: Target, item: u32) -> Result<usize> {
+        if self.bar.menu_pick(target, item)? {
+            self.follow_bar()?;
+        }
+        Ok(target.0)
     }
 
     // `x` and `y` are window pixels.
