@@ -43,8 +43,13 @@ const USAGE: &str = "usage: dock-spike [--edge top|bottom] [--taskbar hide|autoh
 const WM_APPBAR: u32 = WM_APP + 1;
 // Posted by worker threads when results are ready to be picked up.
 const WM_ICONS: u32 = WM_APP + 2;
+// Posted by the wallpaper watch when the desktop settings were written to.
+const WM_DESKTOP_CHANGED: u32 = WM_APP + 3;
 const TIMER_QUIT: usize = 1;
 const TIMER_WINDOWS: usize = 2;
+const TIMER_WALLPAPER: usize = 3;
+// Windows writes several values when the wallpaper changes; check once after.
+const WALLPAPER_SETTLE_MS: u32 = 250;
 // Opening an app fires a burst of window events; wait for it to settle.
 const WINDOWS_SETTLE_MS: u32 = 40;
 // Widget N owns timer TIMER_WIDGET_BASE + N.
@@ -162,6 +167,7 @@ struct App {
     // The message Windows uses to tell us about window changes, or 0 when no
     // widget asked for them.
     shell_hook: u32,
+    wallpaper_watch: Option<wallpaper::Watch>,
     window_rect: RECT,
     tracking_mouse: bool,
     stopped: bool,
@@ -197,6 +203,7 @@ impl App {
             )?,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             shell_hook: 0,
+            wallpaper_watch: None,
             window_rect: RECT::default(),
             tracking_mouse: false,
             stopped: false,
@@ -216,6 +223,13 @@ impl App {
         }
         self.scene.play_intro()?;
         self.arm_all();
+        self.wallpaper_watch = wallpaper::Watch::new(bar::Notifier {
+            hwnd: self.hwnd.0 as isize,
+            message: WM_DESKTOP_CHANGED,
+        });
+        if self.wallpaper_watch.is_none() {
+            log!("could not watch for wallpaper changes");
+        }
         if self.scene.listens(Signal::Windows) {
             unsafe {
                 if RegisterShellHookWindow(self.hwnd).as_bool() {
@@ -354,6 +368,14 @@ impl App {
                 TIMER_QUIT => unsafe {
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 },
+                TIMER_WALLPAPER => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_WALLPAPER);
+                    }
+                    self.scene
+                        .check_wallpaper()
+                        .unwrap_or_else(|e| log!("wallpaper reload failed: {e}"));
+                }
                 TIMER_WINDOWS => {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_WINDOWS);
@@ -371,11 +393,16 @@ impl App {
                 }
                 _ => {}
             },
-            WM_SETTINGCHANGE if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize => {
-                self.scene
-                    .reload_wallpaper()
-                    .unwrap_or_else(|e| log!("wallpaper reload failed: {e}"));
+            WM_DESKTOP_CHANGED => {
+                if let Some(watch) = &self.wallpaper_watch {
+                    watch.arm();
+                }
+                unsafe { SetTimer(Some(self.hwnd), TIMER_WALLPAPER, WALLPAPER_SETTLE_MS, None) };
             }
+            // Programs that set the wallpaper the old way do announce it.
+            WM_SETTINGCHANGE if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize => unsafe {
+                SetTimer(Some(self.hwnd), TIMER_WALLPAPER, WALLPAPER_SETTLE_MS, None);
+            },
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 self.reposition(true)
                     .unwrap_or_else(|e| log!("reposition failed: {e}"));

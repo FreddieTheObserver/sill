@@ -58,6 +58,8 @@ pub struct Scene {
     bar: Bar,
     geo: Geometry,
     strip_rect: RECT,
+    // What the desktop looked like when the strip was last loaded.
+    desktop: Option<wallpaper::Desktop>,
     // Last known pointer position in window pixels, kept so the highlight can
     // be re-aimed when a relayout moves things under a still pointer.
     pointer: Option<(i32, i32)>,
@@ -119,6 +121,7 @@ impl Scene {
             bar,
             geo: Geometry::default(),
             strip_rect: RECT::default(),
+            desktop: None,
             pointer: None,
             hovered: None,
             debug,
@@ -167,11 +170,21 @@ impl Scene {
             right: (g.window.right + pad).min(g.monitor.right),
             bottom: (g.window.bottom + pad).min(g.monitor.bottom),
         };
-        let strip = wallpaper::load(g.monitor, self.strip_rect);
+        let desktop = wallpaper::query(g.monitor);
+        let strip = wallpaper::load(g.monitor, self.strip_rect, &desktop);
+        self.desktop = Some(desktop);
         self.glass.set_strip(&self.dev, &strip)?;
         self.render_glass()?;
         self.dev.trim();
         Ok(())
+    }
+
+    // Called when the wallpaper may have changed. Reloads only if it did.
+    pub fn check_wallpaper(&mut self) -> Result<()> {
+        if self.desktop.as_ref() == Some(&wallpaper::query(self.geo.monitor)) {
+            return Ok(());
+        }
+        self.reload_wallpaper()
     }
 
     fn render_glass(&self) -> Result<()> {
