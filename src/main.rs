@@ -50,6 +50,10 @@ const WM_DESKTOP_CHANGED: u32 = WM_APP + 3;
 const WM_SIGNAL: u32 = WM_APP + 4;
 const TIMER_QUIT: usize = 1;
 const TIMER_WALLPAPER: usize = 3;
+const TIMER_FULLSCREEN: usize = 4;
+// A window may still be growing when the shell's fullscreen notice arrives,
+// so the window in front is looked at again a little later.
+const FULLSCREEN_RECHECK_MS: u32 = 300;
 // Windows writes several values when the wallpaper changes; check once after.
 const WALLPAPER_SETTLE_MS: u32 = 250;
 // Signal N owns timer TIMER_SIGNAL_BASE + N. Opening an app or dragging a
@@ -184,6 +188,18 @@ struct App {
     stopped: bool,
 }
 
+// The class and rect of the window in front, for the log.
+fn foreground_window() -> (String, RECT) {
+    let mut rect = RECT::default();
+    let mut class = [0u16; 128];
+    unsafe {
+        let window = GetForegroundWindow();
+        let _ = GetWindowRect(window, &mut rect);
+        let length = GetClassNameW(window, &mut class).max(0) as usize;
+        (String::from_utf16_lossy(&class[..length]), rect)
+    }
+}
+
 fn monitor_rect(hwnd: HWND) -> RECT {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -250,11 +266,11 @@ impl App {
         if self.wallpaper_watch.is_none() {
             log!("could not watch for wallpaper changes");
         }
-        if self.scene.listens(Signal::Windows) || self.scene.listens(Signal::Language) {
-            unsafe {
-                if RegisterShellHookWindow(self.hwnd).as_bool() {
-                    self.shell_hook = RegisterWindowMessageW(w!("SHELLHOOK"));
-                }
+        // Fullscreen tracking needs window activations too, so this is
+        // registered whatever widgets are on the bar.
+        unsafe {
+            if RegisterShellHookWindow(self.hwnd).as_bool() {
+                self.shell_hook = RegisterWindowMessageW(w!("SHELLHOOK"));
             }
         }
         if let Some(seconds) = self.opts.run_for {
@@ -359,10 +375,33 @@ impl App {
         self.scene.layout(rect, monitor, scale)
     }
 
+    // Whether the window in front fills the dock's monitor, the test Windows
+    // itself uses to hide the taskbar. The shell's own fullscreen notice is
+    // not enough: it also fires when an invisible window of Explorer's gets
+    // the focus as the taskbar hides.
+    fn fullscreen_in_front(&self) -> bool {
+        let monitor = monitor_rect(self.hwnd);
+        let (class, rect) = foreground_window();
+        // The desktop fills the monitor too, but it is not an app.
+        !matches!(class.as_str(), "" | "Progman" | "WorkerW")
+            && rect.left <= monitor.left
+            && rect.top <= monitor.top
+            && rect.right >= monitor.right
+            && rect.bottom >= monitor.bottom
+    }
+
+    fn check_fullscreen(&mut self) {
+        let fullscreen = self.fullscreen_in_front();
+        if fullscreen != self.fullscreen {
+            self.set_fullscreen(fullscreen);
+        }
+    }
+
     // A fullscreen app owns the screen: get out of its way and stop all work.
     fn set_fullscreen(&mut self, fullscreen: bool) {
+        let (class, rect) = foreground_window();
         log!(
-            "fullscreen app {}",
+            "fullscreen app {} (in front: {class} {rect:?})",
             if fullscreen { "entered" } else { "left" }
         );
         unsafe {
@@ -412,13 +451,31 @@ impl App {
                 ABN_POSCHANGED => self
                     .reposition(false)
                     .unwrap_or_else(|e| log!("reposition failed: {e}")),
-                ABN_FULLSCREENAPP => self.set_fullscreen(lparam.0 != 0),
+                ABN_FULLSCREENAPP => {
+                    if (lparam.0 != 0) != self.fullscreen_in_front() {
+                        let (class, rect) = foreground_window();
+                        log!(
+                            "shell says fullscreen={}, but in front is {class} {rect:?}",
+                            lparam.0 != 0
+                        );
+                    }
+                    self.check_fullscreen();
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_FULLSCREEN, FULLSCREEN_RECHECK_MS, None);
+                    }
+                }
                 _ => {}
             },
             WM_TIMER => match wparam.0 {
                 TIMER_QUIT => unsafe {
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 },
+                TIMER_FULLSCREEN => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_FULLSCREEN);
+                    }
+                    self.check_fullscreen();
+                }
                 TIMER_WALLPAPER => {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_WALLPAPER);
@@ -529,10 +586,13 @@ impl App {
                 // marks a fullscreen activation. Title changes are ignored on
                 // purpose: some apps retitle every second.
                 match wparam.0 as u32 & 0x7FFF {
-                    HSHELL_WINDOWCREATED
-                    | HSHELL_WINDOWDESTROYED
-                    | HSHELL_WINDOWACTIVATED
-                    | HSHELL_WINDOWREPLACED => self.raise(Signal::Windows),
+                    HSHELL_WINDOWACTIVATED => {
+                        self.check_fullscreen();
+                        self.raise(Signal::Windows);
+                    }
+                    HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWREPLACED => {
+                        self.raise(Signal::Windows)
+                    }
                     HSHELL_LANGUAGE => self.raise(Signal::Language),
                     _ => {}
                 }

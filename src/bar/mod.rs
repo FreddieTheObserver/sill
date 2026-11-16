@@ -631,10 +631,6 @@ impl Bar {
         self.slots.get(index)?.widget.next_wake()
     }
 
-    pub fn listens(&self, signal: Signal) -> bool {
-        self.slots.iter().any(|s| s.widget.listens(signal))
-    }
-
     pub fn region_at(&self, x: i32, y: i32) -> Option<Target> {
         self.slots.iter().enumerate().find_map(|(slot, s)| {
             let region = s.regions.iter().position(|r| {

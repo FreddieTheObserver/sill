@@ -229,10 +229,6 @@ impl Scene {
         self.bar.next_wake(index)
     }
 
-    pub fn listens(&self, signal: Signal) -> bool {
-        self.bar.listens(signal)
-    }
-
     pub fn wake_widget(&mut self, index: usize) -> Result<()> {
         if self.bar.wake(index)? {
             self.aim_highlight()?;
