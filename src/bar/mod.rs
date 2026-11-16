@@ -581,6 +581,9 @@ pub struct Bar {
     typeset: Option<Typeset>,
     icons: Icons,
     area: RECT,
+    // The part of `area` the bar actually covers: as wide as its content and
+    // centred, like a dock.
+    pill: RECT,
     log_views: bool,
 }
 
@@ -615,6 +618,7 @@ impl Bar {
             typeset: None,
             icons: Icons::new(dev, notifier),
             area: RECT::default(),
+            pill: RECT::default(),
             log_views,
         })
     }
@@ -640,12 +644,16 @@ impl Bar {
         })
     }
 
+    pub fn pill(&self) -> RECT {
+        self.pill
+    }
+
     pub fn region_rect(&self, target: Target) -> Option<RECT> {
         Some(self.slots.get(target.0)?.regions.get(target.1)?.rect)
     }
 
-    // `area` is the bar's rectangle in window pixels. Everything is re-shaped
-    // because a new scale changes every font size.
+    // `area` is the most room the bar may take, in window pixels. Everything
+    // is re-shaped because a new scale changes every font size.
     pub fn set_area(&mut self, dev: &Devices, area: RECT, scale: f32) -> Result<()> {
         self.area = area;
         self.typeset = Some(Typeset::new(dev, scale)?);
@@ -766,10 +774,7 @@ impl Bar {
         };
         let scale = typeset.scale;
         let area = self.area;
-        let (width, height) = (
-            (area.right - area.left) as f32,
-            (area.bottom - area.top) as f32,
-        );
+        let height = (area.bottom - area.top) as f32;
 
         // The tree is tiny, so it is rebuilt from scratch on every change;
         // the expensive part, shaping text, is cached in `Prepared`.
@@ -799,24 +804,19 @@ impl Bar {
             widget_nodes.push((node, content));
         }
 
-        // Start and end take equal shares of the free space, which keeps the
-        // centre section truly centred whatever sits on either side.
+        // Sections sit side by side at their natural width. One with nothing
+        // to show is left out, gap and all.
         let mut section_nodes = Vec::with_capacity(3);
         for (index, children) in sections.iter().enumerate() {
-            let side = index != Section::Center as usize;
+            let shown = self.slots.iter().any(|slot| {
+                slot.section as usize == index && !slot.view.as_ref().is_some_and(Element::is_empty)
+            });
             section_nodes.push(lay(tree.new_with_children(
                 Style {
-                    display: Display::Flex,
+                    display: if shown { Display::Flex } else { Display::None },
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::CENTER,
-                    justify_content: if index == Section::End as usize {
-                        JustifyContent::FLEX_END
-                    } else {
-                        JustifyContent::FLEX_START
-                    },
-                    flex_grow: if side { 1.0 } else { 0.0 },
                     flex_shrink: 0.0,
-                    flex_basis: if side { length(0.0) } else { auto() },
                     size: Size {
                         width: auto(),
                         height: percent(1.0),
@@ -836,7 +836,7 @@ impl Bar {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 size: Size {
-                    width: length(width),
+                    width: auto(),
                     height: length(height),
                 },
                 padding: Rect {
@@ -845,11 +845,26 @@ impl Bar {
                     top: zero(),
                     bottom: zero(),
                 },
+                gap: Size {
+                    width: length(typeset.px(WIDGET_GAP)),
+                    height: zero(),
+                },
                 ..Default::default()
             },
             &section_nodes,
         ))?;
         lay(tree.compute_layout(root, Size::MAX_CONTENT))?;
+
+        let room = area.right - area.left;
+        let width = (lay(tree.layout(root))?.size.width.round() as i32).min(room);
+        let left = area.left + (room - width) / 2;
+        self.pill = RECT {
+            left,
+            top: area.top,
+            right: left + width,
+            bottom: area.bottom,
+        };
+        let pill = self.pill;
 
         let (outset, inset) = (
             typeset.px(REGION_OUTSET) as i32,
@@ -859,8 +874,8 @@ impl Bar {
             let (node, content) = widget_nodes[index];
             let layout = *lay(tree.layout(node))?;
             let section = *lay(tree.layout(section_nodes[slot.section as usize]))?;
-            let left = area.left + (section.location.x + layout.location.x).round() as i32;
-            let top = area.top + (section.location.y + layout.location.y).round() as i32;
+            let left = pill.left + (section.location.x + layout.location.x).round() as i32;
+            let top = pill.top + (section.location.y + layout.location.y).round() as i32;
             let (w, h) = (
                 layout.size.width.round() as i32,
                 layout.size.height.round() as i32,

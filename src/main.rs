@@ -650,7 +650,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // These need no app state, and some arrive while a handler is already
         // running (SetWindowPos sends WM_WINDOWPOSCHANGED synchronously).
         match msg {
-            WM_WINDOWPOSCHANGED => appbar::notify_pos_changed(hwnd),
+            // Setting the window region sends this too, with nothing moved;
+            // only a real move, resize or restack concerns the shell.
+            WM_WINDOWPOSCHANGED => {
+                let flags = (*(lparam.0 as *const WINDOWPOS)).flags;
+                let unmoved = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+                if flags.0 & unmoved.0 != unmoved.0 {
+                    appbar::notify_pos_changed(hwnd);
+                }
+            }
             WM_ACTIVATE => appbar::notify_activate(hwnd),
             WM_RBUTTONUP => {
                 show_menu(hwnd);

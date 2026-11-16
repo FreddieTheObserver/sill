@@ -6,6 +6,7 @@ use windows::{
     },
     Win32::{
         Foundation::{HWND, RECT},
+        Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
         System::WinRT::Composition::ICompositorDesktopInterop,
     },
     core::*,
@@ -31,6 +32,8 @@ const BLUR: f32 = 2.2;
 const STRIP_MARGIN: f32 = 28.0;
 const TINT: [f32; 4] = [0.015, 0.015, 0.02, 0.30];
 const HOVER_RADIUS: f32 = 9.0;
+// How far past the pill its shadow reaches, so the click region keeps it whole.
+const SHADOW_ROOM: f32 = 10.0;
 
 #[derive(Default)]
 struct Geometry {
@@ -48,6 +51,7 @@ impl Geometry {
 
 // Everything on screen: the glass, the hover highlight and the widget bar.
 pub struct Scene {
+    hwnd: HWND,
     dev: Devices,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -112,6 +116,7 @@ impl Scene {
         target.SetRoot(&root)?;
 
         Ok(Self {
+            hwnd,
             dev,
             _target: target,
             root,
@@ -132,14 +137,16 @@ impl Scene {
     // Called whenever the window rect, monitor or DPI changes.
     pub fn layout(&mut self, window: RECT, monitor: RECT, scale: f32) -> Result<()> {
         let (w, h) = (window.right - window.left, window.bottom - window.top);
-        let mut geo = Geometry {
+        let geo = Geometry {
             scale,
             window,
             monitor,
             pill: RECT::default(),
         };
+        // The most room the bar may take. It covers only what its content
+        // needs, and `geo.pill` follows it.
         let margin = geo.px(MARGIN);
-        geo.pill = RECT {
+        let room = RECT {
             left: margin,
             top: margin,
             right: w - margin,
@@ -155,11 +162,40 @@ impl Scene {
         self.content.SetSize(size)?;
         self.glass.resize(&self.dev, w as u32, h as u32)?;
 
+        self.bar.set_area(&self.dev, room, scale)?;
+        self.geo.pill = self.bar.pill();
         self.reload_wallpaper()?;
-        self.bar.set_area(&self.dev, self.geo.pill, scale)?;
+        self.clip_to_pill();
         self.aim_highlight()?;
         self.dev.trim();
         Ok(())
+    }
+
+    // Runs after every change to the bar. When the bar's width changed, the
+    // glass is drawn again around it and the click region follows.
+    fn follow_bar(&mut self) -> Result<()> {
+        let pill = self.bar.pill();
+        if pill != self.geo.pill {
+            self.geo.pill = pill;
+            self.render_glass()?;
+            self.clip_to_pill();
+        }
+        self.aim_highlight()
+    }
+
+    // Only the pill and its shadow take clicks; beside it they go through to
+    // whatever is behind. A plain rectangle on purpose: GDI regions have
+    // stepped edges, and a rounded one would cut into the glass's smooth rim.
+    fn clip_to_pill(&self) {
+        let room = self.geo.px(SHADOW_ROOM);
+        let p = self.geo.pill;
+        unsafe {
+            let region = CreateRectRgn(p.left - room, p.top - room, p.right + room, p.bottom + room);
+            // On success the window owns the region.
+            if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+            }
+        }
     }
 
     pub fn reload_wallpaper(&mut self) -> Result<()> {
@@ -231,7 +267,7 @@ impl Scene {
 
     pub fn wake_widget(&mut self, index: usize) -> Result<()> {
         if self.bar.wake(index)? {
-            self.aim_highlight()?;
+            self.follow_bar()?;
         }
         Ok(())
     }
@@ -240,20 +276,21 @@ impl Scene {
     // sleep, a clock change, leaving a fullscreen app.
     pub fn refresh_widgets(&mut self) -> Result<()> {
         if self.bar.refresh_all()? {
-            self.aim_highlight()?;
+            self.follow_bar()?;
         }
         Ok(())
     }
 
     pub fn signal(&mut self, signal: Signal) -> Result<()> {
         if self.bar.signal(signal)? {
-            self.aim_highlight()?;
+            self.follow_bar()?;
         }
         Ok(())
     }
 
     pub fn icons_ready(&mut self) -> Result<()> {
         if self.bar.icons_arrived()? {
+            self.follow_bar()?;
             self.dev.trim();
         }
         Ok(())
@@ -265,7 +302,7 @@ impl Scene {
             return Ok(None);
         };
         if self.bar.click(target, front)? {
-            self.aim_highlight()?;
+            self.follow_bar()?;
         }
         Ok(Some(target.0))
     }
@@ -276,7 +313,7 @@ impl Scene {
             return Ok(());
         };
         if self.bar.scroll(target, notches)? {
-            self.aim_highlight()?;
+            self.follow_bar()?;
         }
         Ok(())
     }
